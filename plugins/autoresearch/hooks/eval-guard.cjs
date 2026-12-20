@@ -54,6 +54,7 @@ const CONTROL_PLANE_FILES = new Set([
   'pareto-frontier.json',
   'outcome-contract.json',
   'eval-audit.json',
+  'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
   'external-caps-policy.json'
@@ -81,6 +82,7 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'pareto-frontier.json',
   'outcome-contract.json',
   'eval-audit.json',
+  'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
   'external-caps-policy.json'

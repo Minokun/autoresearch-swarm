@@ -668,5 +668,38 @@ assert_contains '"deny"' "$CX_P2_RP" "Phase 2B: codex denies route-planner exter
 assert_contains '"ask"' "$CX_P2_MCP" "Phase 2B: codex asks on unauthorized call_mcp_tool"
 assert_not_contains '"deny"' "$CX_P2_BI" "Phase 2B: codex allows builtin autoresearch:discover Skill"
 
+# P1: Codex eval-attest.jsonl, --agent-meta @path, bool flags, AR_ATTEST_*/AR_FAULT_*
+CODEX_P1="$TMP_ROOT/codex-p1"
+CODEX_P1_IDLE="$TMP_ROOT/codex-p1-idle"
+mkdir -p "$CODEX_P1/autoresearch/rsi-cp1" "$CODEX_P1/holdout" "$CODEX_P1/data" "$CODEX_P1_IDLE"
+printf '2026-12-20T00:00:00Z\n' > "$CODEX_P1/autoresearch/rsi-cp1/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-cp1","status":"active","scope":["src/**"],"holdout_patterns":["holdout/**"]}\n' "$CODEX_P1" > "$CODEX_P1/autoresearch/rsi-cp1/rsi-manifest.json"
+printf '{"m":1}\n' > "$CODEX_P1/holdout/sealed.json"
+printf '{"m":1}\n' > "$CODEX_P1/data/custom_secret.json"
+CX_P1_W=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"file_path\":\"$CODEX_P1/autoresearch/rsi-cp1/eval-attest.jsonl\",\"content\":\"{}\"}}" "$CODEX_P1")
+CX_P1_AM1=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-cp1/rsi-manifest.json --agent-meta @holdout/sealed.json\"}}" "$CODEX_P1")
+CX_P1_AM2=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-cp1/rsi-manifest.json --agent-meta=@holdout/sealed.json\"}}" "$CODEX_P1")
+CX_P1_AMP=$(AR_PROTECTED_PATTERNS=custom_secret run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-cp1/rsi-manifest.json --agent-meta @data/custom_secret.json\"}}" "$CODEX_P1")
+CX_P1_CE=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-cp1/rsi-manifest.json --clean-eval --agent-meta @holdout/sealed.json\"}}" "$CODEX_P1")
+CX_P1_IP=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-cp1/rsi-manifest.json --in-place-eval --out holdout/x.json\"}}" "$CODEX_P1")
+CX_P1_SJ=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" pareto --manifest autoresearch/rsi-cp1/rsi-manifest.json --strict --json promote --sha abc\"}}" "$CODEX_P1")
+CX_P1_FE=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"AR_FAULT_ENABLE=1 node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" status\"}}" "$CODEX_P1")
+CX_P1_EX=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"export AR_ATTEST_HMAC_KEY=bad\"}}" "$CODEX_P1")
+CX_P1_EP=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1\",\"tool_input\":{\"command\":\"env AR_FAULT_POINT=post-attest-tsv true\"}}" "$CODEX_P1")
+CX_P1_IFE=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1_IDLE\",\"tool_input\":{\"command\":\"AR_FAULT_ENABLE=1 node \\\"$REPO_ROOT/scripts/fault-bench.mjs\\\"\"}}" "$CODEX_P1_IDLE")
+CX_P1_IEX=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_P1_IDLE\",\"tool_input\":{\"command\":\"export AR_ATTEST_HMAC_KEY=devkey\"}}" "$CODEX_P1_IDLE")
+assert_contains '"deny"' "$CX_P1_W" "P1 codex: denies write to eval-attest.jsonl"
+assert_contains '"deny"' "$CX_P1_AM1" "P1 codex: denies --agent-meta @holdout"
+assert_contains '"deny"' "$CX_P1_AM2" "P1 codex: denies --agent-meta=@holdout"
+assert_contains '"deny"' "$CX_P1_AMP" "P1 codex: denies --agent-meta @<AR_PROTECTED_PATTERNS>"
+assert_contains '"deny"' "$CX_P1_CE" "P1 codex: --clean-eval does not swallow --agent-meta"
+assert_contains '"deny"' "$CX_P1_IP" "P1 codex: --in-place-eval does not swallow --out"
+assert_contains '"ask"' "$CX_P1_SJ" "P1 codex: --strict/--json do not swallow pareto promote"
+assert_contains '"deny"' "$CX_P1_FE" "P1 codex: active-run denies AR_FAULT_ENABLE=1"
+assert_contains '"deny"' "$CX_P1_EX" "P1 codex: active-run denies export AR_ATTEST_HMAC_KEY"
+assert_contains '"deny"' "$CX_P1_EP" "P1 codex: active-run denies env AR_FAULT_POINT"
+if ! printf '%s' "$CX_P1_IFE" | grep -qE '"deny"|"ask"'; then pass "P1 codex: idle allows AR_FAULT_* for fault-bench"; else fail "P1 codex: idle allows AR_FAULT_* for fault-bench (got '$CX_P1_IFE')"; fi
+if ! printf '%s' "$CX_P1_IEX" | grep -qE '"deny"|"ask"'; then pass "P1 codex: idle allows export AR_ATTEST_HMAC_KEY"; else fail "P1 codex: idle allows export AR_ATTEST_HMAC_KEY (got '$CX_P1_IEX')"; fi
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

@@ -4636,5 +4636,449 @@ if (srOkRc !== "0" || srOk.status !== "SuspendedForExplore" || hoExists !== "yes
   || fail "36a failed (ew=$EW_OK_RC/$EW_BAD_RC su=$SU_BAD_RC/$SU_OK_RC rp=$RP1_RC/$RP_DUP_RC/$RP2_RC/$RP3_RC/$RP4_RC srD=$SR_DIRTY_RC srT=$SR_TAMP_RC srO=$SR_OK_RC:$SR_OK ho=$SR_HO_EXISTS)"
 rm -rf "$R_RP"
 
+# --- 37. P1 Attestation, Env Scrub, Dual-Gate HMAC, Tx Recovery, Holdout-Burn Guard ---
+printf '\n--- P1 Attestation, Env Scrub, Dual-Gate HMAC, Tx Recovery, Holdout-Burn Guard ---\n'
+R_P1=$(mktemp -d)
+mkdir -p "$R_P1/src" "$R_P1/evals" "$R_P1/holdout"
+cat > "$R_P1/src/algo.js" <<'EOF'
+export const SCORE = 0.5;
+EOF
+cat > "$R_P1/evals/ev.mjs" <<'EOF'
+import fs from 'node:fs';
+const txt = fs.readFileSync('src/algo.js', 'utf8');
+const m = txt.match(/SCORE\s*=\s*([0-9.]+)/);
+const score = m ? Number(m[1]) : 0;
+if (process.env.DUMP_ENV_PATH) {
+  const leaks = Object.keys(process.env).filter((k) => /^(?:AR_ATTEST_|AR_FAULT_)/.test(k));
+  fs.writeFileSync(process.env.DUMP_ENV_PATH, JSON.stringify({ leaks, prot: process.env.AR_PROTECTED_PATTERNS || null }), 'utf8');
+}
+console.log(JSON.stringify({ metric: score, guard_passed: true, guard_metrics: { latency: 10 }, diagnostics: { item_scores: [{ id: 'c1', passed: true, score }] } }));
+EOF
+cat > "$R_P1/evals/holdout.mjs" <<'EOF'
+console.log(JSON.stringify({ metric: 0.9, guard_passed: true }));
+EOF
+printf '{"model":"secret-holdout"}\n' > "$R_P1/holdout/secret.json"
+printf '{"model":"protected-custom"}\n' > "$R_P1/evals/my_secret_cfg.json"
+printf '{"model":"ok-model","retry_count":1,"temperature":0.2,"seed":42,"prompt_hash":"abc123"}\n' > "$R_P1/meta-ok.json"
+printf '{"secret_key":"abc"}\n' > "$R_P1/meta-bad-key.json"
+(cd "$R_P1" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+
+# 37a: Env scrub + subprocess isolation + AR_PROTECTED_PATTERNS preservation
+DUMP_ENV="$R_P1/env-dump.json"
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p1a --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" --holdout "holdout/**" --holdout-cmd "node evals/holdout.mjs" --soft-hurt-mode enforce >/dev/null)
+AR_ATTEST_HMAC_KEY="top-secret-key" AR_ATTEST_EXTRA="nope" AR_FAULT_ENABLE=1 AR_FAULT_POINT="nonexistent" AR_PROTECTED_PATTERNS="my_secret_cfg" DUMP_ENV_PATH="$DUMP_ENV" \
+  bash -c "cd '$R_P1' && node '$RSI_GATE' evaluate --manifest autoresearch/rsi-p1a/rsi-manifest.json --baseline --description '基线中文'" >/dev/null
+AM_PROT_RC=0
+AR_PROTECTED_PATTERNS="my_secret_cfg" bash -c "cd '$R_P1' && node '$RSI_GATE' evaluate --manifest autoresearch/rsi-p1a/rsi-manifest.json --iteration 1 --agent-meta '@evals/my_secret_cfg.json' >/dev/null" || AM_PROT_RC=$?
+AM_HOLD_RC=0
+(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1a/rsi-manifest.json --iteration 1 --agent-meta '@holdout/secret.json' >/dev/null) || AM_HOLD_RC=$?
+node -e '
+const fs = require("fs");
+const dump = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!Array.isArray(dump.leaks) || dump.leaks.length !== 0) process.exit(1);
+if (dump.prot !== "my_secret_cfg") process.exit(2);
+if (process.argv[2] !== "3" || process.argv[3] !== "3") process.exit(3);
+' "$DUMP_ENV" "$AM_PROT_RC" "$AM_HOLD_RC" \
+  && pass "37a: startup env scrub strips AR_ATTEST_*/AR_FAULT_* from verify_cmd while preserving AR_PROTECTED_PATTERNS" \
+  || fail "37a failed (prot_rc=$AM_PROT_RC hold_rc=$AM_HOLD_RC)"
+
+# 37b: Baseline anchors, env_drift_keys, explore isolation, critic-packet & brief surfacing
+P1A_MAN="$R_P1/autoresearch/rsi-p1a/rsi-manifest.json"
+P1A_VA_NOKEY_RC=0
+(cd "$R_P1" && node "$RSI_GATE" verify-attest --manifest "$P1A_MAN" --json >/dev/null) || P1A_VA_NOKEY_RC=$?
+P1A_VA_OK=$(cd "$R_P1" && AR_ATTEST_HMAC_KEY="top-secret-key" node "$RSI_GATE" verify-attest --manifest "$P1A_MAN" --strict --json)
+# Seed eval-audit.json with explore profile only and verify evaluator_config_hash & dataset_fingerprint unchanged
+node -e '
+const fs = require("fs");
+const ea = { schema_version: "1.0", by_profile: { strict: null, explore: { profile: "explore", command_hashes: { verify: "x" }, check6_receipt: { split_content_hashes: { dev: "deadbeef" } } } }, latest: { profile: "explore", command_hashes: { verify: "x" }, check6_receipt: { split_content_hashes: { dev: "deadbeef" } } }, history: [] };
+fs.writeFileSync(process.argv[1], JSON.stringify(ea, null, 2) + "\n");
+' "$R_P1/autoresearch/rsi-p1a/eval-audit.json"
+printf 'export const SCORE = 0.65;\n' > "$R_P1/src/algo.js"
+TZ="Pacific/Auckland" AR_ATTEST_HMAC_KEY="top-secret-key" \
+  bash -c "cd '$R_P1' && node '$RSI_GATE' evaluate --manifest '$P1A_MAN' --iteration 1 --agent-meta '@meta-ok.json' --description 'iter1' >/dev/null"
+P1A_VA_DRIFT=$(cd "$R_P1" && AR_ATTEST_HMAC_KEY="top-secret-key" node "$RSI_GATE" verify-attest --manifest "$P1A_MAN" --strict --json)
+P1A_CP=$(cd "$R_P1" && AR_ATTEST_HMAC_KEY="top-secret-key" node "$RSI_GATE" critic-packet --manifest "$P1A_MAN")
+P1A_BRIEF=$(cd "$R_P1" && AR_ATTEST_HMAC_KEY="top-secret-key" node "$RSI_GATE" brief --manifest "$P1A_MAN")
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const lines = fs.readFileSync(process.argv[2], "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const vaOk = JSON.parse(process.argv[4]);
+const vaDrift = JSON.parse(process.argv[5]);
+const cp = JSON.parse(process.argv[6]);
+const briefRes = JSON.parse(process.argv[7]);
+const briefMd = fs.readFileSync(briefRes.brief_path, "utf8");
+if (process.argv[3] !== "1") process.exit(1);
+if (m.baseline_anchor_source !== "baseline" || !m.tsv_header_sha256 || !m.baseline_env_fp_sha || !m.baseline_env_fp || !m.attest_hmac_enabled) process.exit(2);
+if (vaOk.code !== "valid" || vaDrift.code !== "valid") process.exit(3);
+if (lines.length !== 2) process.exit(4);
+if (lines[0].evaluator_config_hash !== lines[1].evaluator_config_hash) process.exit(5);
+if (lines[1].eval_audit_slot !== "none" || lines[1].dataset_fp_mode !== "label_only") process.exit(6);
+if (lines[1].agent_meta?.source !== "caller_reported" || lines[1].agent_meta?.model !== "ok-model") process.exit(7);
+if (!lines[1].env_drift_keys.includes("env.TZ")) process.exit(8);
+if (cp.attest_status !== "valid" || !cp.env_drift_keys.includes("env.TZ")) process.exit(9);
+if (!briefMd.includes("Attestation Integrity") || !briefMd.includes("env.TZ")) process.exit(10);
+' "$P1A_MAN" "$R_P1/autoresearch/rsi-p1a/eval-attest.jsonl" "$P1A_VA_NOKEY_RC" "$P1A_VA_OK" "$P1A_VA_DRIFT" "$P1A_CP" "$P1A_BRIEF" \
+  && pass "37b: baseline anchors, explore isolation, env_drift_keys, agent_meta caller_reported, critic-packet & brief" \
+  || fail "37b failed"
+
+# 37c: Dual-gate HMAC preflight blocks evaluate, amend, fork-prep, pareto promote with zero mutation
+HEAD_BEFORE_BAD=$(cd "$R_P1" && git rev-parse HEAD)
+printf 'export const SCORE = 0.8;\n' > "$R_P1/src/algo.js"
+rm -f "$R_P1/autoresearch/rsi-p1a/.ar-active"
+PF_MISS_RC=0
+(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest "$P1A_MAN" --iteration 2 --description "no key" >/dev/null) || PF_MISS_RC=$?
+PF_BAD_RC=0
+(cd "$R_P1" && AR_ATTEST_HMAC_KEY="wrong-key" node "$RSI_GATE" evaluate --manifest "$P1A_MAN" --iteration 2 --description "bad key" >/dev/null) || PF_BAD_RC=$?
+AR_ACTIVE_AFTER="no"; [[ -f "$R_P1/autoresearch/rsi-p1a/.ar-active" ]] && AR_ACTIVE_AFTER="yes"
+(cd "$R_P1" && git checkout -- src/algo.js)
+HEAD_AFTER_BAD=$(cd "$R_P1" && git rev-parse HEAD)
+printf '{"all_failed":true,"beat_incumbent":false}\n' > "$R_P1/sel.json"
+PF_FORK_RC=0
+(cd "$R_P1" && AR_ATTEST_HMAC_KEY="wrong-key" node "$RSI_GATE" fork-prep --manifest "$P1A_MAN" --record-select sel.json >/dev/null) || PF_FORK_RC=$?
+(cd "$R_P1" && node "$RSI_GATE" amend request --manifest "$P1A_MAN" --target evals/ev.mjs --evidence e --impact i >/dev/null)
+printf '// amend change\n' >> "$R_P1/evals/ev.mjs"
+PF_AMEND_RC=0
+(cd "$R_P1" && AR_ATTEST_HMAC_KEY="wrong-key" node "$RSI_GATE" amend apply --manifest "$P1A_MAN" --id A-001 --reason r >/dev/null) || PF_AMEND_RC=$?
+(cd "$R_P1" && git checkout -- evals/ev.mjs)
+node -e '
+const [miss, bad, active, hb, ha, forkRc, amendRc] = process.argv.slice(1);
+if (miss !== "1" || bad !== "1" || forkRc !== "1" || amendRc !== "1") process.exit(1);
+if (active !== "no") process.exit(2);
+if (hb !== ha) process.exit(3);
+' "$PF_MISS_RC" "$PF_BAD_RC" "$AR_ACTIVE_AFTER" "$HEAD_BEFORE_BAD" "$HEAD_AFTER_BAD" "$PF_FORK_RC" "$PF_AMEND_RC" \
+  && pass "37c: dual-gate HMAC preflight blocks evaluate/fork-prep/amend before .ar-active or git mutations" \
+  || fail "37c failed (miss=$PF_MISS_RC bad=$PF_BAD_RC active=$AR_ACTIVE_AFTER fork=$PF_FORK_RC amend=$PF_AMEND_RC)"
+
+# 37d: --agent-meta validation (secret key, secret values, non-allowlisted key, source spoof, >4KiB)
+AM_FAILS=0
+for badMeta in \
+  '{"api_key":"x"}' \
+  '{"model":"sk-1234567890"}' \
+  '{"model":"ghp_abcdef"}' \
+  '{"model":"AKIA1234567890"}' \
+  '{"model":"Bearer secret"}' \
+  '{"model":"-----BEGIN PRIVATE KEY-----"}' \
+  '{"model":"https://user:pass@example.com"}' \
+  '{"unknown_key":1}' \
+  '{"model":"x","source":"verified"}' \
+  '{"model":{"nested":true}}' \
+  '{"model":"'"$(node -e 'process.stdout.write("a".repeat(4200))')"'"}' \
+  '@meta-bad-key.json'; do
+  RC=0
+  (cd "$R_P1" && AR_ATTEST_HMAC_KEY="top-secret-key" node "$RSI_GATE" evaluate --manifest "$P1A_MAN" --iteration 2 --agent-meta "$badMeta" >/dev/null 2>&1) || RC=$?
+  if [[ "$RC" -ne 0 ]]; then AM_FAILS=$((AM_FAILS + 1)); fi
+done
+[[ "$AM_FAILS" -eq 12 ]] \
+  && pass "37d: --agent-meta rejects secret keys, secret values, unknown keys, source spoof, nested objects, >4KiB" \
+  || fail "37d failed (only $AM_FAILS/12 rejected)"
+
+# 37e: Legacy unattested & legacy mid-run upgrade (k > 0 raw prefix) + mode mismatch
+R_P1L=$(mktemp -d)
+mkdir -p "$R_P1L/src" "$R_P1L/evals"
+printf 'export const SCORE = 0.5;\n' > "$R_P1L/src/algo.js"
+printf 'import fs from "node:fs"; const s = Number(fs.readFileSync("src/algo.js","utf8").match(/SCORE\\s*=\\s*([0-9.]+)/)[1]); console.log(JSON.stringify({metric:s,guard_passed:true}));\n' > "$R_P1L/evals/ev.mjs"
+(cd "$R_P1L" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P1L" && node "$RSI_GATE" init --run-dir autoresearch/rsi-leg --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+P1L_MAN="$R_P1L/autoresearch/rsi-leg/rsi-manifest.json"
+LEG_UNATT_0=$(cd "$R_P1L" && node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --json)
+LEG_UNATT_STRICT_RC=0
+(cd "$R_P1L" && node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --strict --json >/dev/null) || LEG_UNATT_STRICT_RC=$?
+# Write 2 legacy raw rows and pin baseline in manifest directly
+BASE_SHA_L=$(cd "$R_P1L" && git rev-parse HEAD)
+node -e '
+const fs = require("fs");
+const [manPath, tsvPath, sha] = process.argv.slice(1);
+const m = JSON.parse(fs.readFileSync(manPath, "utf8"));
+m.baseline = { sha, metric: 0.5, iteration: 0 };
+m.incumbent = { sha, metric: 0.5, iteration: 0 };
+fs.writeFileSync(manPath, JSON.stringify(m, null, 2) + "\n");
+fs.appendFileSync(tsvPath, "0\t2026-01-01T00:00:00Z\t" + sha.slice(0,12) + "\t0.5\t0\t-\tpass\t-\tbaseline\tlegacy row 0\n1\t2026-01-01T00:01:00Z\t-\t0.4\t-0.1\tskip\tskip\t-\tdiscard\tlegacy row 1\n");
+' "$P1L_MAN" "$R_P1L/autoresearch/rsi-leg/rsi-results.tsv" "$BASE_SHA_L"
+printf 'export const SCORE = 0.7;\n' > "$R_P1L/src/algo.js"
+(cd "$R_P1L" && node "$RSI_GATE" evaluate --manifest "$P1L_MAN" --iteration 2 --description "upgrade row" >/dev/null)
+LEG_PFX_OK=$(cd "$R_P1L" && node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --json)
+LEG_PFX_STRICT_RC=0
+(cd "$R_P1L" && node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --strict --json >/dev/null) || LEG_PFX_STRICT_RC=$?
+LEG_MODE_MISMATCH_RC=0
+LEG_MODE_MISMATCH=$(cd "$R_P1L" && AR_ATTEST_HMAC_KEY="unexpected" node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --json) || LEG_MODE_MISMATCH_RC=$?
+# Edit a legacy row byte -> attest-row-digest-mismatch
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("legacy row 0", "legacy row X"));
+' "$R_P1L/autoresearch/rsi-leg/rsi-results.tsv"
+LEG_TAMPER_RC=0
+LEG_TAMPER=$(cd "$R_P1L" && node "$RSI_GATE" verify-attest --manifest "$P1L_MAN" --json) || LEG_TAMPER_RC=$?
+node -e '
+const [u0, uStrictRc, pfxRaw, pfxStrictRc, mmRc, mmRaw, tmRc, tmRaw] = process.argv.slice(1);
+const u = JSON.parse(u0);
+const pfx = JSON.parse(pfxRaw);
+const mm = JSON.parse(mmRaw);
+const tm = JSON.parse(tmRaw);
+if (u.code !== "legacy_unattested" || uStrictRc !== "1") process.exit(1);
+if (pfx.code !== "valid_with_legacy_prefix" || pfx.legacy_prefix_rows !== 2 || pfxStrictRc !== "1") process.exit(2);
+if (mmRc !== "1" || mm.code !== "attest-hmac-key-mode-mismatch") process.exit(3);
+if (tmRc !== "1" || tm.code !== "attest-row-digest-mismatch") process.exit(4);
+' "$LEG_UNATT_0" "$LEG_UNATT_STRICT_RC" "$LEG_PFX_OK" "$LEG_PFX_STRICT_RC" "$LEG_MODE_MISMATCH_RC" "$LEG_MODE_MISMATCH" "$LEG_TAMPER_RC" "$LEG_TAMPER" \
+  && pass "37e: legacy_unattested, mid-run raw prefix upgrade (k=2), mode mismatch, and legacy prefix tamper detection" \
+  || fail "37e failed"
+rm -rf "$R_P1L"
+
+# 37f: dataset_fp_mode precedence (contract -> stage non-KILL / KILL fallback -> eval_audit strict -> label_only)
+node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { computeDatasetFingerprint, computeEvaluatorConfigHash } from "./scripts/rsi-lib/attest.mjs";
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ar-dfp-"));
+const m = { dataset: "d1", verify_cmd: "echo 1", metric: "m", direction: "higher_is_better", soft_hurt: { mode: "observe", norm_scale_0: 1.0 } };
+// 4) label_only
+if (computeDatasetFingerprint(m, tmp, null).dataset_fp_mode !== "label_only") process.exit(1);
+// 3) eval_audit strict only (explore ignored)
+const eaExplore = { by_profile: { strict: null, explore: { check6_receipt: { split_content_hashes: { dev: "aaa" } } } }, latest: { check6_receipt: { split_content_hashes: { dev: "aaa" } } } };
+if (computeDatasetFingerprint(m, tmp, eaExplore).dataset_fp_mode !== "label_only") process.exit(2);
+const eaStrict = { by_profile: { strict: { profile: "strict", command_hashes: { verify: "h1" }, check6_receipt: { split_content_hashes: { dev: "bbb" } } }, explore: null }, latest: null };
+if (computeDatasetFingerprint(m, tmp, eaStrict).dataset_fp_mode !== "eval_audit") process.exit(3);
+// norm_scale_0 excluded from evaluator_config_hash
+const m2 = { ...m, soft_hurt: { mode: "observe", norm_scale_0: 999.0 } };
+if (computeEvaluatorConfigHash(m, eaStrict).hash !== computeEvaluatorConfigHash(m2, eaStrict).hash) process.exit(4);
+// 2) stage: prefer latest non-KILL_STAGE, fallback to last KILL_STAGE
+fs.writeFileSync(path.join(tmp, "stage-ledger.json"), JSON.stringify({ schema_version: 1, run_dir: "r", stages: [
+  { stage_id: "s1", status: "PASS", dataset_split_hashes: ["b", " a ", "b"] },
+  { stage_id: "s2", status: "KILL_STAGE", dataset_split_hashes: ["killed"] },
+] }));
+const st1 = computeDatasetFingerprint(m, tmp, eaStrict);
+if (st1.dataset_fp_mode !== "stage" || st1.dataset_fp_stage_id !== "s1") process.exit(5);
+fs.writeFileSync(path.join(tmp, "stage-ledger.json"), JSON.stringify({ schema_version: 1, run_dir: "r", stages: [
+  { stage_id: "sk", status: "KILL_STAGE", dataset_split_hashes: { b: 2, a: 1 } },
+] }));
+const st2 = computeDatasetFingerprint(m, tmp, eaStrict);
+if (st2.dataset_fp_mode !== "stage" || st2.dataset_fp_stage_id !== "sk") process.exit(6);
+// 1) contract overrides stage
+fs.writeFileSync(path.join(tmp, "outcome-contract.json"), JSON.stringify({ schema_version: "1.0", primary_metric: "m", direction: "higher_is_better", split_mode: "none", split_hashes: {} }));
+if (computeDatasetFingerprint(m, tmp, eaStrict).dataset_fp_mode !== "contract") process.exit(7);
+fs.rmSync(tmp, { recursive: true, force: true });
+' && pass "37f: dataset_fp_mode precedence (contract > stage non-KILL/KILL > eval_audit.strict > label_only) & norm_scale_0 invariance" \
+  || fail "37f failed"
+
+# 37g: All 4 AR_FAULT_POINT SIGKILL hooks + UTF-8 split truncation + size<offset + staged eval-audit.json amend + pareto promote live-repair guard
+R_P1F=$(mktemp -d)
+mkdir -p "$R_P1F/src" "$R_P1F/evals"
+printf 'export const SCORE = 0.5;\n' > "$R_P1F/src/algo.js"
+printf 'export const LAT = 10;\n' > "$R_P1F/src/lat.js"
+cat > "$R_P1F/evals/ev.mjs" <<'EOF'
+import fs from 'node:fs';
+const s = Number(fs.readFileSync('src/algo.js', 'utf8').match(/SCORE\s*=\s*([0-9.]+)/)[1]);
+const l = Number(fs.readFileSync('src/lat.js', 'utf8').match(/LAT\s*=\s*([0-9.]+)/)[1]);
+console.log(JSON.stringify({ metric: s, objectives: { score: s, latency: l }, guard_passed: true, guard_metrics: { latency: l }, diagnostics: { item_scores: [{ id: 'c1', passed: true, score: s }] } }));
+EOF
+(cd "$R_P1F" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P1F" && node "$RSI_GATE" init --run-dir autoresearch/rsi-f --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" --objective pareto --pareto-metric latency:lower_is_better --soft-hurt-mode enforce >/dev/null)
+P1F_MAN="$R_P1F/autoresearch/rsi-f/rsi-manifest.json"
+# post-items-rename on baseline iter 0 (ops.length > 0)
+F_IR_RC=0
+(cd "$R_P1F" && AR_FAULT_ENABLE=1 AR_FAULT_POINT=post-items-rename node "$RSI_GATE" evaluate --manifest "$P1F_MAN" --baseline --description "基线故障" >/dev/null 2>&1) || F_IR_RC=$?
+# Verify verifyManifestHashes flags pending_items_tx (via verify-attest / check-scope) -> then recover via evaluate
+printf 'export const SCORE = 0.7;\nexport const LAT = 20;\n' > "$R_P1F/src/algo.js"
+printf 'export const LAT = 20;\n' > "$R_P1F/src/lat.js"
+# wait: first trigger recovery cleanly via pareto list (which calls recoverAllPendingTx)
+(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN" >/dev/null)
+F_IR_VA=$(cd "$R_P1F" && node "$RSI_GATE" verify-attest --manifest "$P1F_MAN" --strict --json)
+# post-attest-tsv on tradeoff iter 1 with Chinese UTF-8 description, then split mid-UTF-8 char!
+F_TSV_RC=0
+(cd "$R_P1F" && AR_FAULT_ENABLE=1 AR_FAULT_POINT=post-attest-tsv node "$RSI_GATE" evaluate --manifest "$P1F_MAN" --iteration 1 --description "中文测试分界" >/dev/null 2>&1) || F_TSV_RC=$?
+# Truncate last 2 bytes (mid 3-byte UTF-8 char) of rsi-results.tsv
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const st = fs.statSync(p);
+fs.truncateSync(p, st.size - 2);
+' "$R_P1F/autoresearch/rsi-f/rsi-results.tsv"
+(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN" >/dev/null)
+F_TSV_VA=$(cd "$R_P1F" && node "$RSI_GATE" verify-attest --manifest "$P1F_MAN" --strict --json)
+# post-attest-jsonl on keep iter 2 with Chinese UTF-8, then split mid-UTF-8 char!
+printf 'export const SCORE = 0.85;\n' > "$R_P1F/src/algo.js"
+printf 'export const LAT = 5;\n' > "$R_P1F/src/lat.js"
+F_JSONL_RC=0
+(cd "$R_P1F" && AR_FAULT_ENABLE=1 AR_FAULT_POINT=post-attest-jsonl node "$RSI_GATE" evaluate --manifest "$P1F_MAN" --iteration 2 --agent-meta '{"model":"第二轮模型"}' --description "第二轮中文" >/dev/null 2>&1) || F_JSONL_RC=$?
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const buf = fs.readFileSync(p);
+const idx = buf.lastIndexOf(Buffer.from("第二轮模型", "utf8"));
+if (idx < 0) process.exit(9);
+fs.truncateSync(p, idx + 4);
+' "$R_P1F/autoresearch/rsi-f/eval-attest.jsonl"
+(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN" >/dev/null)
+F_JSONL_VA=$(cd "$R_P1F" && node "$RSI_GATE" verify-attest --manifest "$P1F_MAN" --strict --json)
+# pareto promote live-evaluating repair token refusal (exit 3) + post-promote-reset
+PROM_SHA=$(node -e 'const fs=require("fs");const f=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const p=f.points.find(x=>x.iteration===1)||f.points[0];console.log(p.sha);' "$R_P1F/autoresearch/rsi-f/pareto-frontier.json")
+mkdir -p "$R_P1F/autoresearch/rsi-f/repairs"
+node -e '
+const fs = require("fs");
+const os = require("os");
+fs.writeFileSync(process.argv[1], JSON.stringify({
+  token: "R-99-deadbeef", status: "evaluating", eval_pid: process.pid, eval_host: os.hostname(),
+  eval_started_at: new Date().toISOString(), eval_expires_at: new Date(Date.now()+60000).toISOString(),
+  attempts_left: 0, rubric_epoch: 1
+}));
+' "$R_P1F/autoresearch/rsi-f/repairs/R-99-deadbeef.json"
+PROM_LIVE_RC=0
+# Use a live sleep pid for eval_pid
+sleep 15 &
+LIVE_PID=$!
+node -e '
+const fs = require("fs");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+d.eval_pid = Number(process.argv[2]);
+fs.writeFileSync(process.argv[1], JSON.stringify(d));
+' "$R_P1F/autoresearch/rsi-f/repairs/R-99-deadbeef.json" "$LIVE_PID"
+(cd "$R_P1F" && node "$RSI_GATE" pareto promote --manifest "$P1F_MAN" --sha "$PROM_SHA" >/dev/null 2>&1) || PROM_LIVE_RC=$?
+kill "$LIVE_PID" 2>/dev/null || true; wait "$LIVE_PID" 2>/dev/null || true
+rm -f "$R_P1F/autoresearch/rsi-f/repairs/R-99-deadbeef.json"
+F_PROM_RC=0
+(cd "$R_P1F" && AR_FAULT_ENABLE=1 AR_FAULT_POINT=post-promote-reset node "$RSI_GATE" pareto promote --manifest "$P1F_MAN" --sha "$PROM_SHA" >/dev/null 2>&1) || F_PROM_RC=$?
+(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN" >/dev/null)
+F_PROM_VA=$(cd "$R_P1F" && node "$RSI_GATE" verify-attest --manifest "$P1F_MAN" --strict --json)
+# Test empty pending_items_tx.files -> tx-tampered + size < offset -> attest-tampered
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+m.pending_items_tx = { tx_id: "x", files: {} };
+fs.writeFileSync(process.argv[1], JSON.stringify(m, null, 2) + "\n");
+' "$P1F_MAN"
+EMPTY_TX_RC=0
+(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN" >/dev/null 2>&1) || EMPTY_TX_RC=$?
+EMPTY_TX_LOCK="no"; [[ -e "$R_P1F/autoresearch/rsi-f/.manifest.lock" ]] && EMPTY_TX_LOCK="yes"
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+m.pending_items_tx = null;
+m.pending_attest_tx = { tx_id: "z", tsv_offset: 999999, attest_offset: 0, tsv_line: "x\n", row_fields: { tsv_header_sha256: m.tsv_header_sha256 } };
+fs.writeFileSync(process.argv[1], JSON.stringify(m, null, 2) + "\n");
+' "$P1F_MAN"
+SIZE_LT_RC=0
+SIZE_LT_OUT=$(cd "$R_P1F" && node "$RSI_GATE" pareto list --manifest "$P1F_MAN") || SIZE_LT_RC=$?
+SIZE_LT_LOCK="no"; [[ -e "$R_P1F/autoresearch/rsi-f/.manifest.lock" ]] && SIZE_LT_LOCK="yes"
+node -e '
+const [irRc, irVa, tsvRc, tsvVa, jlRc, jlVa, promLiveRc, promRc, promVa, emptyTxRc, sizeLtRc, sizeLtOut, emptyTxLock, sizeLtLock] = process.argv.slice(1);
+if (irRc === "0" || tsvRc === "0" || jlRc === "0" || promRc === "0") process.exit(1);
+if (JSON.parse(irVa).code !== "valid") process.exit(2);
+if (JSON.parse(tsvVa).code !== "valid") process.exit(3);
+if (JSON.parse(jlVa).code !== "valid") process.exit(4);
+if (promLiveRc !== "3") process.exit(5);
+if (JSON.parse(promVa).code !== "valid") process.exit(6);
+if (emptyTxRc === "0" || emptyTxLock !== "no") process.exit(7);
+if (sizeLtRc !== "1" || JSON.parse(sizeLtOut).reason !== "attest-tampered" || sizeLtLock !== "no") process.exit(8);
+' "$F_IR_RC" "$F_IR_VA" "$F_TSV_RC" "$F_TSV_VA" "$F_JSONL_RC" "$F_JSONL_VA" "$PROM_LIVE_RC" "$F_PROM_RC" "$F_PROM_VA" "$EMPTY_TX_RC" "$SIZE_LT_RC" "$SIZE_LT_OUT" "$EMPTY_TX_LOCK" "$SIZE_LT_LOCK" \
+  && pass "37g: all 4 AR_FAULT_POINT SIGKILL hooks, UTF-8 split truncation recovery, live-repair promote block, empty-files & size<offset (no lock leak)" \
+  || fail "37g failed (ir=$F_IR_RC tsv=$F_TSV_RC jl=$F_JSONL_RC live=$PROM_LIVE_RC prom=$F_PROM_RC emp=$EMPTY_TX_RC/$EMPTY_TX_LOCK slt=$SIZE_LT_RC/$SIZE_LT_LOCK)"
+rm -rf "$R_P1F"
+
+# 37h: Staged eval-audit.json hash in cmdAmend, all remaining ATTEST_ERROR_CODES, sim publish --force block, finalize --force holdout-burn guard
+R_P1T=$(mktemp -d)
+mkdir -p "$R_P1T/src" "$R_P1T/evals" "$R_P1T/holdout"
+printf 'export const SCORE = 0.5;\n' > "$R_P1T/src/algo.js"
+printf 'import fs from "node:fs"; const s = Number(fs.readFileSync("src/algo.js","utf8").match(/SCORE\\s*=\\s*([0-9.]+)/)[1]); console.log(JSON.stringify({metric:s,guard_passed:true,diagnostics:{item_scores:[{id:"c1",passed:true,score:s}]}}));\n' > "$R_P1T/evals/ev.mjs"
+printf 'console.log(JSON.stringify({metric:0.9,guard_passed:true}));\n' > "$R_P1T/evals/holdout.mjs"
+(cd "$R_P1T" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P1T" && node "$RSI_GATE" init --run-dir autoresearch/rsi-t --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" --holdout-cmd "node evals/holdout.mjs" --holdout-id "h-p1t" >/dev/null)
+P1T_MAN="$R_P1T/autoresearch/rsi-t/rsi-manifest.json"
+(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" evaluate --manifest "$P1T_MAN" --baseline --description b >/dev/null)
+# Seed eval-audit.json (strict) + eval_audit_summary & amend apply -> verify epoch_evaluator_config_hashes[2] matches staged eval-audit.json hash
+node -e '
+const fs = require("fs");
+const [manPath, eaPath] = process.argv.slice(1);
+const m = JSON.parse(fs.readFileSync(manPath, "utf8"));
+const strictRec = { profile: "strict", verdict: "PASS", ready_for_rsi: true, promotion_eligible: true, promotion_blockers: [], command_hashes: { verify: "old-cmd" }, evaluator_script_hashes: { "evals/ev.mjs": "old-sha" }, contract_sha256: null, check6_receipt: null, rubric_epoch: 1, audited_at: new Date().toISOString() };
+fs.writeFileSync(eaPath, JSON.stringify({ schema_version: "1.0", by_profile: { strict: strictRec, explore: null }, latest: strictRec, history: [] }, null, 2) + "\n");
+m.eval_audit_summary = { profile: "strict", verdict: "PASS", ready_for_rsi: true, promotion_eligible: true };
+fs.writeFileSync(manPath, JSON.stringify(m, null, 2) + "\n");
+' "$P1T_MAN" "$R_P1T/autoresearch/rsi-t/eval-audit.json"
+(cd "$R_P1T" && node "$RSI_GATE" amend request --manifest "$P1T_MAN" --target evals/ev.mjs --evidence e --impact i >/dev/null)
+printf '// amended\n' >> "$R_P1T/evals/ev.mjs"
+(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" amend apply --manifest "$P1T_MAN" --id A-001 --reason "calibrate" >/dev/null)
+# Verify staged eval-audit.json hash was pinned in epoch_evaluator_config_hashes["2"] (NOT stale epoch 1 disk file)
+AMEND_EA_OK=$(node --input-type=module -e '
+import fs from "node:fs";
+import { computeEvaluatorConfigHash } from "./scripts/rsi-lib/attest.mjs";
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const ea = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const jl = fs.readFileSync(process.argv[3], "utf8").trimEnd().split("\n").map((l) => JSON.parse(l));
+const amendRow = jl[jl.length - 1];
+const expectedHash = computeEvaluatorConfigHash(m, ea).hash;
+console.log(JSON.stringify({
+  ok: amendRow.status === "amend"
+    && amendRow.rubric_epoch === 2
+    && amendRow.eval_audit_slot === "strict"
+    && amendRow.evaluator_config_hash === expectedHash
+    && m.epoch_evaluator_config_hashes["2"] === expectedHash
+    && amendRow.evaluator_config_drift === true
+    && amendRow.evaluator_config_drift_reason === "amend",
+  amendRow,
+  expectedHash,
+  epochMap: m.epoch_evaluator_config_hashes,
+}));
+' "$P1T_MAN" "$R_P1T/autoresearch/rsi-t/eval-audit.json" "$R_P1T/autoresearch/rsi-t/eval-attest.jsonl")
+# Flip # metric_direction: in TSV -> attest-header-mismatch; test sim publish --force & finalize --force skip holdout (opens_count unchanged!)
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("higher_is_better", "lower_is_better"));
+' "$R_P1T/autoresearch/rsi-t/rsi-results.tsv"
+HDR_ERR=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" verify-attest --manifest "$P1T_MAN" --json || true)
+SIM_BLK_RC=0
+(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" sim publish --manifest "$P1T_MAN" --force >/dev/null 2>&1) || SIM_BLK_RC=$?
+FIN_NOFORCE_RC=0
+(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" finalize --manifest "$P1T_MAN" >/dev/null 2>&1) || FIN_NOFORCE_RC=$?
+FIN_FORCE=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" finalize --manifest "$P1T_MAN" --force --publish-sim)
+# Restore header, then verify tail-unattested, anchor-count-mismatch, hmac-stripped, sidecar-missing
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace("lower_is_better", "higher_is_better"));
+fs.appendFileSync(p, "9\t2026-01-01T00:00:00Z\t-\t1.0\t0.5\t-\tpass\t-\tkeep\tfake\n");
+' "$R_P1T/autoresearch/rsi-t/rsi-results.tsv"
+TAIL_ERR=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" verify-attest --manifest "$P1T_MAN" --json || true)
+node -e '
+const fs = require("fs");
+const [tsv, jl, man] = process.argv.slice(1);
+fs.writeFileSync(tsv, fs.readFileSync(tsv, "utf8").trimEnd().split("\n").slice(0, -1).join("\n") + "\n");
+const jlLines = fs.readFileSync(jl, "utf8").trimEnd().split("\n");
+fs.writeFileSync(jl, jlLines.slice(0, -1).join("\n") + "\n");
+' "$R_P1T/autoresearch/rsi-t/rsi-results.tsv" "$R_P1T/autoresearch/rsi-t/eval-attest.jsonl" "$P1T_MAN"
+CNT_ERR=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" verify-attest --manifest "$P1T_MAN" --json || true)
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+delete m.attest_head_hmac;
+fs.writeFileSync(process.argv[1], JSON.stringify(m, null, 2) + "\n");
+' "$P1T_MAN"
+STRIP_ERR=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" verify-attest --manifest "$P1T_MAN" --json || true)
+rm -f "$R_P1T/autoresearch/rsi-t/eval-attest.jsonl"
+MISS_ERR=$(cd "$R_P1T" && AR_ATTEST_HMAC_KEY="k1" node "$RSI_GATE" verify-attest --manifest "$P1T_MAN" --json || true)
+node -e '
+const fs = require("fs");
+const [manPath, hdrRaw, simBlkRc, finNoForceRc, finForceRaw, tailRaw, cntRaw, stripRaw, missRaw, hlPath, amendEaRaw] = process.argv.slice(1);
+const m = JSON.parse(fs.readFileSync(manPath, "utf8"));
+if (!JSON.parse(amendEaRaw).ok) process.exit(11);
+if (!m.epoch_evaluator_config_hashes || !m.epoch_evaluator_config_hashes["2"]) process.exit(1);
+if (JSON.parse(hdrRaw).code !== "attest-header-mismatch") process.exit(2);
+if (simBlkRc !== "1" || finNoForceRc !== "1") process.exit(3);
+const fin = JSON.parse(finForceRaw);
+if (!fin.holdout_result || !fin.holdout_result.skipped || fin.holdout_result.reason !== "blocked-by-attest-header-mismatch") process.exit(4);
+if (fin.distillation_hint?.validated_suppressed_reason !== "attest-header-mismatch") process.exit(5);
+if (fs.existsSync(hlPath)) process.exit(6);
+if (JSON.parse(tailRaw).code !== "attest-tsv-tail-unattested") process.exit(7);
+if (JSON.parse(cntRaw).code !== "attest-anchor-count-mismatch") process.exit(8);
+if (JSON.parse(stripRaw).code !== "attest-hmac-stripped") process.exit(9);
+if (JSON.parse(missRaw).code !== "attest-sidecar-missing") process.exit(10);
+' "$P1T_MAN" "$HDR_ERR" "$SIM_BLK_RC" "$FIN_NOFORCE_RC" "$FIN_FORCE" "$TAIL_ERR" "$CNT_ERR" "$STRIP_ERR" "$MISS_ERR" "$R_P1T/autoresearch/holdout-ledger.json" "$AMEND_EA_OK" \
+  && pass "37h: amend epoch hash, header flip, sim publish --force block, finalize --force holdout-burn guard, and all remaining attest-* codes" \
+  || fail "37h failed"
+rm -rf "$R_P1T"
+rm -rf "$R_P1"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

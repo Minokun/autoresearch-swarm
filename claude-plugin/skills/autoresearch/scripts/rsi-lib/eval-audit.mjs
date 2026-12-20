@@ -28,7 +28,39 @@ export const EVAL_AUDIT_MIN_SPLIT_POWER = 10;
 export const EVAL_AUDIT_NOISE_WARN_REL_SPREAD = 0.02;
 export const EVAL_AUDIT_SLOW_MEDIAN_MS = 15000;
 
-const CONTROL_PLANE_OUT_RE = /(?:^|\/)(?:rsi-manifest\.json|guard-margins\.jsonl|guard-margin-drift\.json|pareto-frontier\.json|holdout-ledger\.json|LEARNINGS\.utility\.json|outcome-contract\.json|eval-audit\.json|route-plan\.json|orchestrator-state\.json|external-caps-policy\.json|probes\/index\.json)$/i;
+const CONTROL_PLANE_OUT_RE = /(?:^|\/)(?:rsi-manifest\.json|guard-margins\.jsonl|guard-margin-drift\.json|pareto-frontier\.json|holdout-ledger\.json|LEARNINGS\.utility\.json|outcome-contract\.json|eval-audit\.json|eval-attest\.jsonl|route-plan\.json|orchestrator-state\.json|external-caps-policy\.json|probes\/index\.json)$/i;
+export const PROBE_RESULT_REL_RE = /(?:^|\/)probes\/.*\.result\.json$/i;
+export const VIEWER_EXTRA_DENY_RE = /(?:^|\/)(?:LEARNINGS\.utility\.json|LEARNINGS\.md|playbook\.md|last_diagnostics\.json|seen-hashes\.json)(?:$)|(?:^|\/)autoresearch\/sim(?:\/|$)|(?:^|\/)repairs(?:\/|$)|\.(?:next|lock)$|\.tmp\./i;
+export const ALL_CONTROL_PLANE_BASENAMES = Object.freeze([
+  'rsi-manifest.json',
+  'rsi-results.tsv',
+  'sim-memory.json',
+  'initial-untracked.json',
+  'swarm-state.json',
+  'swarm-board.jsonl',
+  'stepping-stones.json',
+  'probe-ledger.tsv',
+  'discovery-state.json',
+  'stage-ledger.json',
+  'research-charter.md',
+  'holdout-ledger.json',
+  'incumbent_items.json',
+  'prev_incumbent_items.json',
+  'last_rejected_items.json',
+  'regret-digest.json',
+  'regret-streaks.json',
+  'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json',
+  'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json',
+  'eval-attest.jsonl',
+]);
+const ALL_CONTROL_PLANE_BASENAME_SET = new Set(ALL_CONTROL_PLANE_BASENAMES);
 const GUARD_RULE_KEY_RE = /^([A-Za-z0-9_.:-]+)\s*(<=|>=|==|!=|<|>)\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/;
 const SPLIT_ID_KEYS = ['id', 'case_id', 'uid', 'sample_id'];
 const SPLIT_CONTAINER_KEYS = ['items', 'cases', 'samples', 'data'];
@@ -426,10 +458,17 @@ function isStrictlyWorse(candMetric, baseMetric, direction, eps = 1e-12) {
   return candMetric < baseMetric - eps;
 }
 
-function validateOutPath(repoRoot, outPath, holdoutPatterns, matchesHoldout) {
+export function validateOutPath(repoRoot, outPath, holdoutPatterns, matchesHoldout, opts = {}) {
   const resolved = resolveInsideRepo(repoRoot, outPath);
   if (!resolved.ok) {
     return { ok: false, reason: 'out_path_outside_repo', error: '--out must resolve inside git repo root' };
+  }
+  if (Array.isArray(opts.allowedExts) && opts.allowedExts.length > 0) {
+    const ext = path.extname(resolved.rel).toLowerCase();
+    const allowed = opts.allowedExts.map((e) => String(e).toLowerCase());
+    if (!allowed.includes(ext)) {
+      return { ok: false, reason: 'out_path_ext_denied', error: `--out extension must be one of: ${allowed.join(', ')}` };
+    }
   }
   if (holdoutPatterns.length > 0 && typeof matchesHoldout === 'function' && matchesHoldout(resolved.rel, holdoutPatterns)) {
     return { ok: false, reason: 'out_path_holdout_denied', error: '--out cannot match --holdout pattern' };
@@ -437,8 +476,17 @@ function validateOutPath(repoRoot, outPath, holdoutPatterns, matchesHoldout) {
   if (isProtectedEvalPath(resolved.rel, matchesHoldout)) {
     return { ok: false, reason: 'out_path_protected_denied', error: '--out cannot target a protected evaluator path' };
   }
+  if (opts.protectedHashes && typeof opts.protectedHashes === 'object' && Object.prototype.hasOwnProperty.call(opts.protectedHashes, resolved.rel)) {
+    return { ok: false, reason: 'out_path_protected_denied', error: '--out cannot overwrite a pinned protected_hashes file' };
+  }
   if (REPAIR_PATCH_REL_RE.test(resolved.rel) || CONTROL_PLANE_OUT_RE.test(resolved.rel)) {
     return { ok: false, reason: 'out_path_control_plane_denied', error: '--out cannot overwrite control-plane or repair files' };
+  }
+  if (opts.denyAllControlPlane && (ALL_CONTROL_PLANE_BASENAME_SET.has(path.basename(resolved.rel)) || PROBE_RESULT_REL_RE.test(resolved.rel))) {
+    return { ok: false, reason: 'out_path_control_plane_denied', error: '--out cannot overwrite control-plane or probe result files' };
+  }
+  if (opts.extraDenyRe && opts.extraDenyRe.test(resolved.rel)) {
+    return { ok: false, reason: 'out_path_control_plane_denied', error: '--out cannot overwrite restricted artifact paths' };
   }
   return { ok: true, absPath: resolved.absReal, relPath: resolved.rel };
 }

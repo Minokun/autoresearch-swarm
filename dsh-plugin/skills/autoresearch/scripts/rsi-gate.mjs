@@ -156,6 +156,46 @@ import {
   parseStageDatasetHashes as parseStageDatasetHashesLib,
   parseStageDumbBaseline as parseStageDumbBaselineLib,
 } from './rsi-lib/stage-holdout.mjs';
+import {
+  ATTEST_FILE,
+  ATTEST_ENV_SCRUB_RE,
+  isHardAttestFailure,
+  attestPathForRun,
+  buildSanitizedSubprocessEnv,
+  parseAgentMeta,
+  readTsvInfo,
+  assertAttestWriteReady,
+  buildPreparedLedgerIntent,
+  finalizeAttestRecord,
+  applyAnchorPatchToManifest,
+  appendBufferAtOffsetAtomic,
+  verifyAttestation,
+} from './rsi-lib/attest.mjs';
+
+// Capture attestation key and fault-injection knobs once at startup, then scrub from process.env
+const ATTEST_HMAC_KEY_RAW = typeof process.env.AR_ATTEST_HMAC_KEY === 'string' && process.env.AR_ATTEST_HMAC_KEY.length > 0
+  ? process.env.AR_ATTEST_HMAC_KEY
+  : null;
+const FAULT_ENABLE = process.env.AR_FAULT_ENABLE === '1';
+const FAULT_POINT = typeof process.env.AR_FAULT_POINT === 'string' && process.env.AR_FAULT_POINT.trim()
+  ? process.env.AR_FAULT_POINT.trim()
+  : null;
+for (const envKey of Object.keys(process.env)) {
+  if (ATTEST_ENV_SCRUB_RE.test(envKey)) {
+    delete process.env[envKey];
+  }
+}
+const ALLOWED_FAULT_POINTS = new Set([
+  'post-items-rename',
+  'post-promote-reset',
+  'post-attest-tsv',
+  'post-attest-jsonl',
+]);
+function maybeInjectFault(point) {
+  if (FAULT_ENABLE && ALLOWED_FAULT_POINTS.has(point) && FAULT_POINT === point) {
+    process.kill(process.pid, 'SIGKILL');
+  }
+}
 
 function die(msg, code = 2) {
   console.error(`rsi-gate error: ${msg}`);
@@ -332,6 +372,7 @@ function runGit(args, cwd) {
     cwd,
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
+    env: buildSanitizedSubprocessEnv(process.env),
   });
 }
 
@@ -340,6 +381,7 @@ function gitStatusPorcelain(repoRoot) {
     cwd: repoRoot,
     encoding: 'buffer',
     maxBuffer: 20 * 1024 * 1024,
+    env: buildSanitizedSubprocessEnv(process.env),
   });
   if (res.status !== 0) {
     const err = res.stderr ? res.stderr.toString('utf8') : 'git status failed';
@@ -795,7 +837,7 @@ function captureTempIndexPatch(repoRoot, changedFiles) {
     return { ok: false, reason: 'patch-capture-failed' };
   }
   const tmpIdx = path.join(os.tmpdir(), `ar-ridx-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
-  const env = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+  const env = { ...buildSanitizedSubprocessEnv(process.env), GIT_INDEX_FILE: tmpIdx };
   try {
     const rt = spawnSync('git', ['read-tree', 'HEAD'], { cwd: repoRoot, env, encoding: 'utf8' });
     if (rt.status !== 0) return { ok: false, reason: 'patch-capture-failed', detail: (rt.stderr || '').trim() };
@@ -880,10 +922,114 @@ function updateManifestAtomic(manifestPath, mutator) {
   });
 }
 
+const PENDING_TX_KEYS = ['pending_items_tx', 'pending_pareto_tx', 'pending_attest_tx', 'pending_promote_tx'];
+
+function findAnyPendingTxKey(manifest) {
+  if (!manifest || typeof manifest !== 'object') return null;
+  for (const k of PENDING_TX_KEYS) {
+    if (manifest[k] != null) return k;
+  }
+  return null;
+}
+
+function formatTsvLine(cols) {
+  return cols.map(sanitizeTsvCell).join('\t') + '\n';
+}
+
+function applyManifestPatchAndDeletes(fresh, patch, deletes) {
+  if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+    for (const [k, v] of Object.entries(patch)) {
+      fresh[k] = v;
+    }
+  }
+  if (Array.isArray(deletes)) {
+    for (const k of deletes) {
+      delete fresh[k];
+    }
+  }
+}
+
+function computeManifestPatchDiff(beforeObj, afterObj) {
+  const patch = {};
+  const deletes = [];
+  const beforeKeys = new Set(Object.keys(beforeObj));
+  const afterKeys = new Set(Object.keys(afterObj));
+  for (const k of afterKeys) {
+    if (PENDING_TX_KEYS.includes(k)) continue;
+    if (!beforeKeys.has(k) || JSON.stringify(beforeObj[k]) !== JSON.stringify(afterObj[k])) {
+      patch[k] = afterObj[k];
+    }
+  }
+  for (const k of beforeKeys) {
+    if (PENDING_TX_KEYS.includes(k)) continue;
+    if (!afterKeys.has(k)) {
+      deletes.push(k);
+    }
+  }
+  return { patch, deletes };
+}
+
+function unwrapLockFatal(res) {
+  if (res && res.fatalDie) {
+    die(res.fatalDie.msg, res.fatalDie.code);
+  }
+  if (res && res.fatalJson) {
+    emitJson(res.fatalJson.payload);
+    process.exit(res.fatalJson.code);
+  }
+  return res;
+}
+
+function recoverPendingPromoteTx(manifestPath, opts = {}) {
+  const abs = path.resolve(manifestPath);
+  const runDirAbs = path.dirname(abs);
+  const initial = readJsonFileOrNull(abs);
+  if (!initial || initial.pending_promote_tx == null) {
+    return { recovered: false, manifest: initial };
+  }
+  const runInside = () => withManifestLock(runDirAbs, () => {
+    const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    const tx = fresh.pending_promote_tx;
+    if (!tx || typeof tx !== 'object') {
+      return { recovered: false, manifest: fresh };
+    }
+    const targetSha = String(tx.target_sha || '').trim();
+    const prevSha = tx.prev_sha ? String(tx.prev_sha).trim() : null;
+    if (!targetSha || !tx.next_incumbent || typeof tx.next_incumbent !== 'object') {
+      return { fatalDie: { msg: 'tx-tampered: malformed pending_promote_tx', code: 1 } };
+    }
+    const headRes = runGit(['rev-parse', 'HEAD'], fresh.repo_root);
+    if (headRes.status !== 0) {
+      return { fatalDie: { msg: `tx-tampered: cannot resolve HEAD during pending_promote_tx recovery: ${(headRes.stderr || '').trim()}`, code: 1 } };
+    }
+    const actualHead = headRes.stdout.trim();
+    if (actualHead === targetSha) {
+      fresh.incumbent = tx.next_incumbent;
+      if (tx.ledger_intent && typeof tx.ledger_intent === 'object') {
+        if (fresh.pending_attest_tx != null) {
+          return { fatalDie: { msg: 'tx-tampered: pending_attest_tx already set while promoting pending_promote_tx', code: 1 } };
+        }
+        fresh.pending_attest_tx = tx.ledger_intent;
+      }
+      fresh.pending_promote_tx = null;
+      writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+      return { recovered: true, action: 'roll-forward', manifest: fresh };
+    }
+    if (prevSha && actualHead === prevSha) {
+      fresh.pending_promote_tx = null;
+      writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+      return { recovered: true, action: 'abort', manifest: fresh };
+    }
+    return { fatalDie: { msg: `tx-tampered: pending_promote_tx HEAD mismatch (actual=${actualHead}, target=${targetSha}, prev=${prevSha})`, code: 1 } };
+  });
+  const res = opts.repairLockHeld ? runInside() : withRepairLock(runDirAbs, runInside);
+  return unwrapLockFatal(res);
+}
+
 function recoverPendingItemsTx(manifestPath) {
   const abs = path.resolve(manifestPath);
   const runDirAbs = path.dirname(abs);
-  return withManifestLock(runDirAbs, () => {
+  const res = withManifestLock(runDirAbs, () => {
     const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
     const tx = fresh.pending_items_tx;
     if (!tx || typeof tx !== 'object' || !tx.files || typeof tx.files !== 'object') {
@@ -891,6 +1037,9 @@ function recoverPendingItemsTx(manifestPath) {
     }
     const repoRoot = fresh.repo_root;
     const entries = Object.entries(tx.files);
+    if (entries.length === 0) {
+      return { fatalDie: { msg: 'tx-tampered: pending_items_tx has empty files map', code: 1 } };
+    }
     const classified = [];
     let nextCount = 0;
     let tamperedMsg = null;
@@ -924,11 +1073,11 @@ function recoverPendingItemsTx(manifestPath) {
     }
 
     if (tamperedMsg) {
-      die(`tx-tampered: ${tamperedMsg}`);
+      return { fatalDie: { msg: `tx-tampered: ${tamperedMsg}`, code: 2 } };
     }
 
     if (nextCount === 0) {
-      // All non-unchanged entries are still at PREV: roll back cleanly
+      // All non-unchanged entries are still at PREV: roll back cleanly & discard patch/intents
       for (const item of classified) {
         try { fs.rmSync(item.nextAbs, { force: true }); } catch { /* ignore */ }
       }
@@ -942,7 +1091,7 @@ function recoverPendingItemsTx(manifestPath) {
       if (item.state === 'PREV' && item.nextSha !== null) {
         const stagedSha = sha256NullableFile(item.nextAbs);
         if (stagedSha !== item.nextSha) {
-          die(`tx-incomplete-tampered: missing or corrupt ${item.spec.rel}.next (expected=${item.nextSha}, actual=${stagedSha})`);
+          return { fatalDie: { msg: `tx-incomplete-tampered: missing or corrupt ${item.spec.rel}.next (expected=${item.nextSha}, actual=${stagedSha})`, code: 2 } };
         }
       }
     }
@@ -962,15 +1111,209 @@ function recoverPendingItemsTx(manifestPath) {
       const dfd = fs.openSync(runDirAbs, 'r');
       try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
     } catch { /* best-effort */ }
+    applyManifestPatchAndDeletes(fresh, tx.manifest_patch, tx.manifest_patch_deletes);
+    if (tx.pareto_intent && typeof tx.pareto_intent === 'object') {
+      fresh.pending_pareto_tx = tx.pareto_intent;
+    }
+    if (tx.ledger_intent && typeof tx.ledger_intent === 'object') {
+      fresh.pending_attest_tx = tx.ledger_intent;
+    }
     fresh.pending_items_tx = null;
     writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
     return { recovered: true, action: 'roll-forward', manifest: fresh };
   });
+  return unwrapLockFatal(res);
 }
 
-function commitItemsTx(manifestPath, runDirAbs, stagedEntries, extraMutator) {
+function recoverPendingParetoTx(manifestPath) {
+  const abs = path.resolve(manifestPath);
+  const runDirAbs = path.dirname(abs);
+  const initial = readJsonFileOrNull(abs);
+  if (!initial || initial.pending_pareto_tx == null) {
+    return { recovered: false, manifest: initial, paretoMeta: null };
+  }
+  return withManifestLock(runDirAbs, () => {
+    const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    const tx = fresh.pending_pareto_tx;
+    if (!tx || typeof tx !== 'object' || !tx.entry || typeof tx.entry !== 'object') {
+      return { recovered: false, manifest: fresh, paretoMeta: null };
+    }
+    const frontierPath = tx.frontier_path || path.join(runDirAbs, fresh.pareto_file || PARETO_FRONTIER_FILE);
+    const objectives = Array.isArray(tx.objectives) ? tx.objectives : (fresh.objectives || []);
+    const maxFrontier = Number(tx.max_frontier || PARETO_MAX_FRONTIER);
+    let paretoMeta = null;
+    withFileLock(`${frontierPath}.lock`, () => {
+      const doc = loadParetoFrontier(frontierPath, objectives);
+      // Idempotent upsert by sha
+      const targetSha = String(tx.entry.sha || '').toLowerCase();
+      if (targetSha && Array.isArray(doc.points)) {
+        doc.points = doc.points.filter((p) => String(p?.sha || '').toLowerCase() !== targetSha);
+      }
+      const inserted = pruneAndInsertFrontier(doc, tx.entry, objectives, maxFrontier);
+      saveParetoFrontier(frontierPath, inserted.doc);
+      paretoMeta = {
+        frontier_size: inserted.frontier_size,
+        dominated_removed: inserted.dominated_removed,
+      };
+    }, { label: 'pareto' });
+    fresh.pending_pareto_tx = null;
+    writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+    return { recovered: true, action: 'roll-forward', manifest: fresh, paretoMeta };
+  });
+}
+
+function recoverPendingAttestTx(manifestPath) {
+  const abs = path.resolve(manifestPath);
+  const runDirAbs = path.dirname(abs);
+  const initial = readJsonFileOrNull(abs);
+  if (!initial || initial.pending_attest_tx == null) {
+    return { recovered: false, manifest: initial };
+  }
+  const res = withManifestLock(runDirAbs, () => {
+    const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    const tx = fresh.pending_attest_tx;
+    if (!tx || typeof tx !== 'object' || !tx.row_fields || typeof tx.tsv_line !== 'string') {
+      return { fatalDie: { msg: 'attest-tampered: malformed pending_attest_tx', code: 1 } };
+    }
+    const mustHaveHmac = Boolean(
+      tx.hmac_required === true
+      || tx.anchor_patch?.attest_hmac_enabled === true
+      || fresh.attest_hmac_enabled === true
+    );
+    if (mustHaveHmac) {
+      if (!ATTEST_HMAC_KEY_RAW) {
+        return {
+          fatalJson: {
+            code: 1,
+            payload: {
+              ok: false,
+              status: 'attest-hmac-key-missing',
+              reason: 'attest-hmac-key-missing',
+              error: 'Cannot recover pending_attest_tx with hmac_required=true without AR_ATTEST_HMAC_KEY.',
+            },
+          },
+        };
+      }
+      const preflight = assertAttestWriteReady(fresh, runDirAbs, ATTEST_HMAC_KEY_RAW);
+      if (!preflight.ok) {
+        return {
+          fatalJson: {
+            code: 1,
+            payload: {
+              ok: false,
+              status: preflight.code,
+              reason: preflight.code,
+              error: preflight.error,
+            },
+          },
+        };
+      }
+    }
+
+    const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
+    const attestPath = attestPathForRun(runDirAbs);
+    const tsvOffset = Number(tx.tsv_offset);
+    const attestOffset = Number(tx.attest_offset);
+    if (!Number.isInteger(tsvOffset) || tsvOffset < 0 || !Number.isInteger(attestOffset) || attestOffset < 0) {
+      return { fatalDie: { msg: 'attest-tampered: invalid byte offsets in pending_attest_tx', code: 1 } };
+    }
+    if (fs.existsSync(tsvPath) && tx.row_fields.tsv_header_sha256) {
+      const liveHeader = readTsvInfo(tsvPath);
+      if (!liveHeader.headerSha256 || liveHeader.headerSha256 !== tx.row_fields.tsv_header_sha256) {
+        return {
+          fatalJson: {
+            code: 1,
+            payload: {
+              ok: false,
+              status: 'attest-header-mismatch',
+              reason: 'attest-header-mismatch',
+              error: 'rsi-results.tsv header changed while pending_attest_tx was in flight.',
+            },
+          },
+        };
+      }
+    }
+
+    const finalized = finalizeAttestRecord(tx, fresh, ATTEST_HMAC_KEY_RAW);
+    const tsvBuf = Buffer.from(tx.tsv_line, 'utf8');
+    const tsvRes = appendBufferAtOffsetAtomic(tsvPath, tsvOffset, tsvBuf, 'rsi-results.tsv');
+    if (!tsvRes.ok) {
+      return {
+        fatalJson: {
+          code: 1,
+          payload: { ok: false, status: tsvRes.code, reason: tsvRes.code, error: tsvRes.error },
+        },
+      };
+    }
+    maybeInjectFault('post-attest-tsv');
+
+    const jsonlRes = appendBufferAtOffsetAtomic(attestPath, attestOffset, finalized.jsonLineBuf, ATTEST_FILE);
+    if (!jsonlRes.ok) {
+      return {
+        fatalJson: {
+          code: 1,
+          payload: { ok: false, status: jsonlRes.code, reason: jsonlRes.code, error: jsonlRes.error },
+        },
+      };
+    }
+    maybeInjectFault('post-attest-jsonl');
+
+    applyAnchorPatchToManifest(fresh, tx.anchor_patch);
+    fresh.attest_initialized = true;
+    fresh.attest_row_count = finalized.nextRowCount;
+    fresh.attest_head_digest = finalized.nextHeadDigest;
+    if (finalized.nextHeadHmac) {
+      fresh.attest_head_hmac = finalized.nextHeadHmac;
+    }
+    fresh.pending_attest_tx = null;
+    writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+    return { recovered: true, action: 'roll-forward', manifest: fresh, attest_record: finalized.fullRecord };
+  });
+  return unwrapLockFatal(res);
+}
+
+function recoverAllPendingTx(manifestPath, opts = {}) {
+  const abs = path.resolve(manifestPath);
+  let recovered = false;
+  const actions = [];
+  let manifest = JSON.parse(fs.readFileSync(abs, 'utf8'));
+
+  // Phase 1: pending_promote_tx
+  const r1 = recoverPendingPromoteTx(abs, { repairLockHeld: Boolean(opts.repairLockHeld) });
+  if (r1.recovered) { recovered = true; actions.push(`promote:${r1.action}`); manifest = r1.manifest; }
+
+  // Phase 2: pending_items_tx
+  const r2 = recoverPendingItemsTx(abs);
+  if (r2.recovered) { recovered = true; actions.push(`items:${r2.action}`); manifest = r2.manifest; }
+
+  // Phase 3: pending_pareto_tx
+  const r3 = recoverPendingParetoTx(abs);
+  if (r3.recovered) { recovered = true; actions.push(`pareto:${r3.action}`); manifest = r3.manifest; }
+
+  // Phase 4: pending_attest_tx
+  const r4 = recoverPendingAttestTx(abs);
+  if (r4.recovered) { recovered = true; actions.push(`attest:${r4.action}`); manifest = r4.manifest; }
+
+  return { recovered, actions, manifest, paretoMeta: r3.paretoMeta || null };
+}
+
+function failOnAttestPreflight(preflight) {
+  emitJson({
+    ok: false,
+    status: preflight.code,
+    reason: preflight.code,
+    error: preflight.error,
+  });
+  process.exit(1);
+}
+
+function commitStateAndLedgerTx(manifestPath, runDirAbs, stagedEntries, extraMutator, opts = {}) {
   const abs = path.resolve(manifestPath);
   const currentManifest = JSON.parse(fs.readFileSync(abs, 'utf8'));
+  const pendingKeyBefore = findAnyPendingTxKey(currentManifest);
+  if (pendingKeyBefore) {
+    die(`pending-tx-in-flight: unrecovered ${pendingKeyBefore} already present in rsi-manifest.json`);
+  }
   const repoRoot = currentManifest.repo_root;
   const runDirRel = toPosix(currentManifest.run_dir);
   const txFiles = {};
@@ -991,56 +1334,138 @@ function commitItemsTx(manifestPath, runDirAbs, stagedEntries, extraMutator) {
     ops.push({ shaKey, rel, liveAbs, nextAbs, dataBuf, prevSha, nextSha });
   }
 
+  const hasLedgerIntent = Boolean(opts.ledgerIntent && typeof opts.ledgerIntent === 'object');
+  const hasParetoIntent = Boolean(opts.paretoIntent && typeof opts.paretoIntent === 'object');
+
   if (ops.length === 0) {
-    if (extraMutator) {
-      return updateManifestAtomic(abs, extraMutator);
+    // NEVER write an empty pending_items_tx
+    let updated = currentManifest;
+    if (extraMutator || hasLedgerIntent || hasParetoIntent) {
+      updated = unwrapLockFatal(withManifestLock(runDirAbs, () => {
+        const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+        const pendingKey = findAnyPendingTxKey(fresh);
+        if (pendingKey) {
+          return { fatalDie: { msg: `pending-tx-in-flight: unrecovered ${pendingKey} already present in rsi-manifest.json`, code: 2 } };
+        }
+        let preflight = null;
+        if (hasLedgerIntent) {
+          preflight = assertAttestWriteReady(fresh, runDirAbs, ATTEST_HMAC_KEY_RAW);
+          if (!preflight.ok) {
+            return { fatalJson: { code: 1, payload: { ok: false, status: preflight.code, reason: preflight.code, error: preflight.error } } };
+          }
+        }
+        const beforeSnapshot = JSON.parse(JSON.stringify(fresh));
+        if (extraMutator) extraMutator(fresh);
+        if (hasParetoIntent) {
+          fresh.pending_pareto_tx = opts.paretoIntent;
+        }
+        if (hasLedgerIntent) {
+          fresh.pending_attest_tx = buildPreparedLedgerIntent({
+            freshBeforeMutate: beforeSnapshot,
+            draftAfterMutate: fresh,
+            runDirAbs,
+            stagedEntries: [],
+            intentInput: opts.ledgerIntent,
+            hmacKey: ATTEST_HMAC_KEY_RAW,
+            enableHmacOnFirstWrite: Boolean(preflight?.enableHmacOnFirstWrite),
+          });
+        }
+        writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
+        return fresh;
+      }));
     }
-    return currentManifest;
+    let paretoMeta = null;
+    if (hasParetoIntent) {
+      const pr = recoverPendingParetoTx(abs);
+      if (pr.manifest) updated = pr.manifest;
+      paretoMeta = pr.paretoMeta || null;
+    }
+    if (hasLedgerIntent) {
+      const ar = recoverPendingAttestTx(abs);
+      if (ar.manifest) updated = ar.manifest;
+    }
+    if (opts.returnMeta) return { manifest: updated, paretoMeta };
+    return updated;
   }
 
-  // Stage all .next files atomically before recording tx intent
+  // Stage all .next files atomically outside lock before recording tx intent
   for (const op of ops) {
     if (op.dataBuf !== null) {
       writeFileAtomic(op.nextAbs, op.dataBuf);
     }
   }
 
+  let updatedManifest = null;
   try {
-    withManifestLock(runDirAbs, () => {
+    updatedManifest = unwrapLockFatal(withManifestLock(runDirAbs, () => {
       const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
-      if (fresh.pending_items_tx != null) {
-        die('pending-tx-in-flight: unrecovered pending_items_tx already present in rsi-manifest.json');
+      const pendingKey = findAnyPendingTxKey(fresh);
+      if (pendingKey) {
+        return { fatalDie: { msg: `pending-tx-in-flight: unrecovered ${pendingKey} already present in rsi-manifest.json`, code: 2 } };
       }
+      let preflight = null;
+      if (hasLedgerIntent) {
+        preflight = assertAttestWriteReady(fresh, runDirAbs, ATTEST_HMAC_KEY_RAW);
+        if (!preflight.ok) {
+          return { fatalJson: { code: 1, payload: { ok: false, status: preflight.code, reason: preflight.code, error: preflight.error } } };
+        }
+      }
+      const beforeSnapshot = JSON.parse(JSON.stringify(fresh));
+      const draft = JSON.parse(JSON.stringify(fresh));
+      if (extraMutator) extraMutator(draft);
+      const { patch: manifestPatch, deletes: manifestPatchDeletes } = computeManifestPatchDiff(beforeSnapshot, draft);
+      const preparedLedgerIntent = hasLedgerIntent
+        ? buildPreparedLedgerIntent({
+            freshBeforeMutate: beforeSnapshot,
+            draftAfterMutate: draft,
+            runDirAbs,
+            stagedEntries,
+            intentInput: opts.ledgerIntent,
+            hmacKey: ATTEST_HMAC_KEY_RAW,
+            enableHmacOnFirstWrite: Boolean(preflight?.enableHmacOnFirstWrite),
+          })
+        : null;
+
       fresh.pending_items_tx = {
+        tx_id: preparedLedgerIntent?.tx_id || crypto.randomUUID(),
         created_at: new Date().toISOString(),
         files: txFiles,
+        ...(Object.keys(manifestPatch).length > 0 ? { manifest_patch: manifestPatch } : {}),
+        ...(manifestPatchDeletes.length > 0 ? { manifest_patch_deletes: manifestPatchDeletes } : {}),
+        ...(hasParetoIntent ? { pareto_intent: opts.paretoIntent } : {}),
+        ...(preparedLedgerIntent ? { ledger_intent: preparedLedgerIntent } : {}),
       };
       writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
-    });
 
-    // Apply all renames / deletions
-    for (const op of ops) {
-      if (op.dataBuf !== null) {
-        fs.renameSync(op.nextAbs, op.liveAbs);
-      } else {
-        fs.rmSync(op.liveAbs, { force: true });
+      // Hold .manifest.lock across renames, fsync, and manifest commit
+      for (const op of ops) {
+        if (op.dataBuf !== null) {
+          fs.renameSync(op.nextAbs, op.liveAbs);
+        } else {
+          fs.rmSync(op.liveAbs, { force: true });
+        }
       }
-    }
-    try {
-      const dfd = fs.openSync(runDirAbs, 'r');
-      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
-    } catch { /* best-effort */ }
+      try {
+        const dfd = fs.openSync(runDirAbs, 'r');
+        try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+      } catch { /* best-effort */ }
 
-    return withManifestLock(runDirAbs, () => {
-      const fresh = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      maybeInjectFault('post-items-rename');
+
       for (const op of ops) {
         fresh[op.shaKey] = op.nextSha;
       }
-      if (extraMutator) extraMutator(fresh);
+      applyManifestPatchAndDeletes(fresh, manifestPatch, manifestPatchDeletes);
+      if (hasParetoIntent) {
+        fresh.pending_pareto_tx = opts.paretoIntent;
+      }
+      if (preparedLedgerIntent) {
+        fresh.pending_attest_tx = preparedLedgerIntent;
+      }
       fresh.pending_items_tx = null;
       writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
       return fresh;
-    });
+    }));
   } catch (err) {
     // Only unlink .next if tx was not persisted yet (otherwise leave intact for recoverPendingItemsTx)
     try {
@@ -1053,6 +1478,45 @@ function commitItemsTx(manifestPath, runDirAbs, stagedEntries, extraMutator) {
     } catch { /* ignore */ }
     throw err;
   }
+
+  let paretoMeta = null;
+  if (hasParetoIntent) {
+    const pr = recoverPendingParetoTx(abs);
+    if (pr.manifest) updatedManifest = pr.manifest;
+    paretoMeta = pr.paretoMeta || null;
+  }
+  if (hasLedgerIntent) {
+    const ar = recoverPendingAttestTx(abs);
+    if (ar.manifest) updatedManifest = ar.manifest;
+  }
+  if (opts.returnMeta) return { manifest: updatedManifest, paretoMeta };
+  return updatedManifest;
+}
+
+function appendLedgerRow(manifestPath, runDirAbs, cols, meta = {}) {
+  const tsvLine = formatTsvLine(cols);
+  const rawIter = cols[0];
+  const parsedIter = Number(rawIter);
+  const iteration = Number.isInteger(parsedIter) ? parsedIter : (meta.iteration ?? null);
+  const ts = meta.ts || String(cols[1] ?? new Date().toISOString());
+  const rawMetric = cols[3];
+  const metric = (typeof rawMetric === 'number' && Number.isFinite(rawMetric))
+    ? rawMetric
+    : (meta.metric !== undefined ? meta.metric : null);
+  const status = meta.status || String(cols[8] ?? '');
+  return commitStateAndLedgerTx(manifestPath, runDirAbs, [], null, {
+    ledgerIntent: {
+      tsv_line: tsvLine,
+      iteration,
+      status,
+      ts,
+      commit_sha: meta.commit_sha ?? null,
+      parent_sha: meta.parent_sha,
+      from_sha: meta.from_sha ?? null,
+      metric,
+      agent_meta: meta.agent_meta ?? null,
+    },
+  });
 }
 
 function getSoftHurtConfig(manifest) {
@@ -2289,6 +2753,10 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'bootstrap-ci',
   'eval-audit',
   'ack-eval-audit-bypass',
+  'strict',
+  'json',
+  'clean-eval',
+  'in-place-eval',
   'summary',
   'pretty',
   'help',
@@ -2530,6 +2998,12 @@ const SUBCOMMAND_HELP = {
   'critic-packet': [
     'Usage: rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000] [--max-arm-results-chars 8000]',
   ],
+  'verify-attest': [
+    'Usage: rsi-gate.mjs verify-attest --manifest <path> [--strict] [--json]',
+    '',
+    'Verifies eval-attest.jsonl chain, TSV header binding, row digests, manifest anchors,',
+    'and optional AR_ATTEST_HMAC_KEY HMAC signatures (read-only).',
+  ],
   brief: [
     'Usage: rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]',
   ],
@@ -2596,6 +3070,7 @@ function printHelp(subcmd) {
     '  stage           Manage TS-RSI stage-ledger.json: register | complete | status',
     '  holdout         Track project-level holdout opens: status | record | check',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
+    '  verify-attest   Verify tamper-evident eval-attest.jsonl chain & manifest anchors (read-only)',
     '  brief           Generate 1-page promotion-brief.md',
     '  amend           Human-gated evaluator calibration: request | status | apply',
     '  finalize        Execute optional paired holdout, close run, remove .ar-active, sync worktree ledger',
@@ -2694,7 +3169,7 @@ function runShellCmd(cmd, cwd, timeoutSec) {
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 20 * 1024 * 1024,
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    env: { ...buildSanitizedSubprocessEnv(process.env), PYTHONDONTWRITEBYTECODE: '1' },
   });
   const elapsedMs = Date.now() - t0;
   const timedOut = Boolean(res.error && res.error.code === 'ETIMEDOUT');
@@ -4318,12 +4793,14 @@ function verifyManifestHashes(manifest) {
         tampered.push({ path: itemsRel, expected: expectedSha, actual: actualItemsSha });
       }
     }
-    if (manifest.pending_items_tx != null) {
-      tampered.push({
-        path: toPosix(path.join(manifest.run_dir, 'rsi-manifest.json')),
-        expected: null,
-        actual: 'pending-tx-unrecovered',
-      });
+    for (const txKey of PENDING_TX_KEYS) {
+      if (manifest[txKey] != null) {
+        tampered.push({
+          path: toPosix(path.join(manifest.run_dir, 'rsi-manifest.json')),
+          expected: null,
+          actual: txKey === 'pending_items_tx' ? 'pending-tx-unrecovered' : `${txKey}-unrecovered`,
+        });
+      }
     }
   }
   return tampered;
@@ -4338,6 +4815,7 @@ function computeScopeFilesHash(repoRoot, scopeGlobs, runDirRel, opts = {}) {
     cwd: repoRoot,
     encoding: 'buffer',
     maxBuffer: 20 * 1024 * 1024,
+    env: buildSanitizedSubprocessEnv(process.env),
   });
   if (res.status !== 0) {
     throw new Error(`git ls-files failed: ${(res.stderr || '').toString('utf8').trim()}`);
@@ -5040,6 +5518,9 @@ function cmdInit(argv) {
     last_rejected_base_sha: null,
     regret_streaks_sha: null,
     pending_items_tx: null,
+    pending_pareto_tx: null,
+    pending_attest_tx: null,
+    pending_promote_tx: null,
     soft_hurt: {
       mode: softHurtMode,
       max_count: softHurtMaxCount,
@@ -5196,7 +5677,7 @@ function cmdEvaluate(argv) {
       'manifest', 'baseline', 'iteration', 'from-sha', 'description', 'no-commit',
       'no-rollback', 'no-sim', 'force-eval', 'problem-id', 'problem-name', 'action',
       'predict-buckets', 'predict-cases', 'competing-hypothesis', 'abort-if', 'outcome',
-      'repair-of', 'worker', 'axis',
+      'repair-of', 'worker', 'axis', 'agent-meta',
     ],
   });
   if (flags.help) {
@@ -5205,12 +5686,24 @@ function cmdEvaluate(argv) {
   }
   if (!flags.manifest) die('--manifest is required');
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized). Start a new run with init.');
   }
   const softHurtCfg = getSoftHurtConfig(manifest);
+
+  let agentMeta = null;
+  if (flags['agent-meta'] !== undefined) {
+    const amRes = parseAgentMeta(flags['agent-meta'], {
+      readSafeJson: (relOrAbs, code, maxBytes) => assertSafeInputJsonPath(manifest, relOrAbs, code, maxBytes),
+    });
+    if (!amRes.ok) {
+      emitJson({ ok: false, reason: amRes.reason, error: amRes.error });
+      process.exit(amRes.exitCode || 2);
+    }
+    agentMeta = amRes.value;
+  }
 
   const isBaseline = Boolean(flags.baseline);
   const axisFlag = flags.axis !== undefined ? String(flags.axis).trim() : '';
@@ -5270,6 +5763,12 @@ function cmdEvaluate(argv) {
   const lastDiagPath = path.join(runDirAbs, 'last_diagnostics.json');
   const simPath = simPathForManifest(manifest);
   const nowIso = new Date().toISOString();
+
+  // Dual-gate read-only attestation preflight BEFORE any side effect (.ar-active, merge, eval, token, git commit)
+  const attestPreflight = assertAttestWriteReady(manifest, runDirAbs, ATTEST_HMAC_KEY_RAW);
+  if (!attestPreflight.ok) {
+    failOnAttestPreflight(attestPreflight);
+  }
 
   // Touch .ar-active so hook TTL stays fresh
   try {
@@ -5402,7 +5901,7 @@ function cmdEvaluate(argv) {
     const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
     const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
     if (actualHead !== manifest.incumbent.sha) {
-      appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description], { commit_sha: actualHead || null, parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'history-tampered',
         iteration,
@@ -5432,6 +5931,7 @@ function cmdEvaluate(argv) {
       cwd: manifest.repo_root,
       encoding: 'buffer',
       maxBuffer: 10 * 1024 * 1024,
+      env: buildSanitizedSubprocessEnv(process.env),
     });
     if (diffNamesRes.status === 0) {
       const filesSet = new Set();
@@ -5467,7 +5967,7 @@ function cmdEvaluate(argv) {
       runGit(['reset', '-q', 'HEAD'], manifest.repo_root);
       performRollback(manifest, { preserveUntracked: preMergeUntracked });
       removeSquashMsg();
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'merge-conflict', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'merge-conflict', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       const detail = [mergeRes.stderr, mergeRes.stdout].filter(Boolean).join('\n').trim().slice(-1200);
       emitJson({
         ok: false,
@@ -5496,7 +5996,7 @@ function cmdEvaluate(argv) {
   if (scopeCheck.tampered_files.length > 0) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
     settleRepairCheckedOut('verifier-tampered');
-    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'verifier-tampered', description]);
+    appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'verifier-tampered', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
     emitJson({ status: 'verifier-tampered', iteration, scope_check: scopeCheck });
     process.exit(isBaseline ? 1 : 0);
   }
@@ -5561,13 +6061,14 @@ function cmdEvaluate(argv) {
         const pairCheck = computeItemFlipMetrics(incItems, candItemInfoRef.items);
         if (pairCheck.ok) {
           const rejBuf = JSON.stringify(candItemInfoRef.items) + '\n';
-          manifest = commitItemsTx(
+          manifest = commitStateAndLedgerTx(
             manifestPath,
             runDirAbs,
             [{ shaKey: 'last_rejected_items_sha', file: 'last_rejected_items.json', content: rejBuf }],
             (fresh) => {
               fresh.last_rejected_base_sha = manifest.incumbent?.sha || null;
-            }
+            },
+            { ledgerIntent: null }
           );
           const digest = buildRegretDigest({
             incItems,
@@ -5636,7 +6137,7 @@ function cmdEvaluate(argv) {
     const headRes = runGit(['rev-parse', 'HEAD'], manifest.repo_root);
     const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
     if (actualHead !== manifest.incumbent.sha) {
-      appendTsvRow(tsvPath, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, actualHead.slice(0, 12) || '-', '-', '-', '-', 'fail', '-', 'history-tampered', description], { commit_sha: actualHead || null, parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'history-tampered',
         iteration,
@@ -5648,7 +6149,7 @@ function cmdEvaluate(argv) {
     if (!scopeCheck.ok) {
       if (!noRollback) performRollback(manifest, rollbackOpts);
       settleRepairCheckedOut(scopeCheck.status);
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', scopeCheck.status, description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', scopeCheck.status, description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({ status: scopeCheck.status, iteration, scope_check: scopeCheck });
       process.exit(0);
     }
@@ -5686,7 +6187,7 @@ function cmdEvaluate(argv) {
           description,
           abortIfFlag || competingHypothesisFlag || 'verified-no-change',
         ]);
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metricBeforeSnapshot ?? '-', '0', '-', '-', '-', 'verified-no-change', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metricBeforeSnapshot ?? '-', '0', '-', '-', '-', 'verified-no-change', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'verified-no-change',
           iteration,
@@ -5699,7 +6200,7 @@ function cmdEvaluate(argv) {
       }
       settleRepairCheckedOut('no-op');
       const loopExtras = applyLoopControl(manifest, manifestPath, 'no-op');
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '0', '-', '-', '-', 'no-op', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'no-op',
         iteration,
@@ -5728,7 +6229,7 @@ function cmdEvaluate(argv) {
       if (!noRollback) performRollback(manifest, rollbackOpts);
       settleRepairCheckedOut('repair-unchanged');
       const loopExtras = applyLoopControl(manifest, manifestPath, 'soft-hurt-fail');
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', 'skip', 'fail', 'repair-unchanged', 'soft-hurt-fail', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '0', 'skip', 'fail', 'repair-unchanged', 'soft-hurt-fail', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'soft-hurt-fail',
         stage: 'repair-gate',
@@ -5750,7 +6251,7 @@ function cmdEvaluate(argv) {
         if (!noRollback) performRollback(manifest, rollbackOpts);
         const loopExtras = applyLoopControl(manifest, manifestPath, 'discard');
         const dupDesc = `[duplicate-scope-hash] duplicate of iter ${dupEntry.iteration} (${scopeHash.slice(0, 12)}) | ${description}`;
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '0', 'skip', 'skip', '-', 'discard', dupDesc]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '0', 'skip', 'skip', '-', 'discard', dupDesc], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'discard',
           duplicate_of_iteration: dupEntry.iteration,
@@ -5848,7 +6349,7 @@ function cmdEvaluate(argv) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
     settleEvaluating('exhausted', 'verify-crash');
     maybeRecordSeen('crash');
-    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description]);
+    appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'crash', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
     emitJson({
       status: 'crash',
       stage: 'verify',
@@ -5865,7 +6366,7 @@ function cmdEvaluate(argv) {
     if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
     settleEvaluating('exhausted', 'metric-error');
     maybeRecordSeen('metric-error');
-    appendTsvRow(tsvPath, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description]);
+    appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', '-', '-', '-', 'fail', '-', 'metric-error', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
     emitJson({
       status: 'metric-error',
       iteration,
@@ -5886,7 +6387,7 @@ function cmdEvaluate(argv) {
     if (!objRes.ok) {
       if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
       settleEvaluating('exhausted', 'pareto-missing-objectives');
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, '0', 'skip', 'skip', '-', 'metric-error', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, '0', 'skip', 'skip', '-', 'metric-error', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'metric-error',
         iteration,
@@ -5926,7 +6427,7 @@ function cmdEvaluate(argv) {
         currDiagnostics: vParsed.diagnostics,
       });
       const loopExtras = finishNonBaselineControl('discard');
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'discard',
         pareto_status: paretoEval.duplicate ? 'duplicate' : 'dominated',
@@ -5959,7 +6460,7 @@ function cmdEvaluate(argv) {
       currDiagnostics: vParsed.diagnostics,
     });
     const loopExtras = finishNonBaselineControl('discard');
-    appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
+    appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
     emitJson({
       status: 'discard',
       iteration,
@@ -6097,7 +6598,7 @@ function cmdEvaluate(argv) {
       const regretDigest = recordRejectedRegret(candItemInfo);
       const simUpdate = maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
       const loopExtras = finishNonBaselineControl('guard-fail');
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', verifyOnlyRules.length > 0 ? vRulesEval.summary : stage15FailureReason, 'guard-fail', description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', verifyOnlyRules.length > 0 ? vRulesEval.summary : stage15FailureReason, 'guard-fail', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: 'guard-fail',
         stage: 'verify-flip-guard',
@@ -6200,7 +6701,7 @@ function cmdEvaluate(argv) {
           }
           maybeRecordSeen('repair-requested');
           const regretDigest = recordRejectedRegret(candItemInfo);
-          appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', `${softHurtRes.reason}:${rToken}`, 'repair-requested', description]);
+          appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', `${softHurtRes.reason}:${rToken}`, 'repair-requested', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
           emitJson({
             status: 'repair-requested',
             stage: 'soft-hurt-gate',
@@ -6229,7 +6730,7 @@ function cmdEvaluate(argv) {
       const regretDigest = recordRejectedRegret(candItemInfo);
       const simUpdate = maybeRecordSim(shStatus, { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
       const loopExtras = finishNonBaselineControl(shStatus);
-      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', softHurtRes.reason, shStatus, description]);
+      appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'fail', softHurtRes.reason, shStatus, description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
       emitJson({
         status: shStatus,
         stage: 'soft-hurt-gate',
@@ -6260,7 +6761,7 @@ function cmdEvaluate(argv) {
         const regretDigest = recordRejectedRegret(candItemInfo);
         const simUpdate = maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, currDiagnostics: vParsed.diagnostics });
         const loopExtras = finishNonBaselineControl('discard-noise');
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard-noise', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard-noise', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'discard-noise',
           stage: 'cluster-bootstrap',
@@ -6345,7 +6846,7 @@ function cmdEvaluate(argv) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
         settleEvaluating('exhausted', 'confirm-crash');
         maybeRecordSeen('crash');
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'crash',
           stage: 'confirm-multi-seed',
@@ -6380,7 +6881,7 @@ function cmdEvaluate(argv) {
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: partialConfirmMean, currDiagnostics: vParsed.diagnostics })
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', stLabel, description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
         emitJson({ status: stLabel, stage: 'confirm-multi-seed', iteration, metric, delta, confirm_metric: partialConfirmMean, detail: failDetail, ...(!isBaseline ? { anti_gaming_warnings: antiGamingWarnings } : {}), ...loopExtras, ...(simUpdate ? { sim_update: simUpdate } : {}) });
         process.exit(isBaseline ? 1 : 0);
       }
@@ -6417,7 +6918,7 @@ function cmdEvaluate(argv) {
             currDiagnostics: vParsed.diagnostics,
           });
           const loopExtras = finishNonBaselineControl('discard-noise');
-          appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
+          appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
           emitJson({
             status: 'discard-noise',
             stage: 'confirm-multi-seed',
@@ -6447,7 +6948,7 @@ function cmdEvaluate(argv) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
         settleEvaluating('exhausted', 'confirm-crash');
         maybeRecordSeen('crash');
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'crash',
           stage: 'confirm',
@@ -6474,7 +6975,7 @@ function cmdEvaluate(argv) {
         if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
         settleEvaluating('exhausted', 'confirm-parse-crash');
         maybeRecordSeen('crash');
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'crash', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'crash',
           stage: 'confirm',
@@ -6521,7 +7022,7 @@ function cmdEvaluate(argv) {
           ? maybeRecordSim('discard-noise', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
           : null;
         const loopExtras = !isBaseline ? finishNonBaselineControl('discard-noise') : {};
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), 'fail', 'skip', '-', 'discard-noise', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'discard-noise',
           stage: 'confirm',
@@ -6584,7 +7085,7 @@ function cmdEvaluate(argv) {
       ? maybeRecordSim('guard-fail', { metricAfter: metric, deltaVal: delta, confirmVal: confirmMetric, currDiagnostics: vParsed.diagnostics })
       : null;
     const loopExtras = !isBaseline ? finishNonBaselineControl('guard-fail') : {};
-    appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', rulesEval.summary, 'guard-fail', description]);
+    appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', rulesEval.summary, 'guard-fail', description], { parent_sha: isBaseline ? null : (manifest.incumbent?.sha || null), from_sha: fromSha, agent_meta: agentMeta });
     emitJson({
       status: isBaseline ? 'baseline-guard-fail' : 'guard-fail',
       iteration,
@@ -6626,6 +7127,33 @@ function cmdEvaluate(argv) {
     const incObj = { ...baseObj, iteration: 0 };
     let regretDigest = null;
 
+    const baselineParetoIntent = isParetoMode
+      ? {
+          frontier_path: paretoFrontierPath,
+          entry: {
+            sha: manifest.baseline_sha,
+            iteration: 0,
+            primary_metric: metric,
+            objectives: candObjectives,
+            pareto_ref: null,
+            recorded_at: nowIso,
+          },
+          objectives: manifest.objectives,
+          max_frontier: PARETO_MAX_FRONTIER,
+        }
+      : null;
+    const baselineLedgerIntent = {
+      tsv_line: formatTsvLine([0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]),
+      iteration: 0,
+      status: 'baseline',
+      ts: nowIso,
+      commit_sha: manifest.baseline_sha,
+      parent_sha: null,
+      from_sha: null,
+      metric,
+      agent_meta: agentMeta,
+    };
+
     if (shouldPinIncumbentItems(manifest, candItemInfo)) {
       const normScale0 = softHurtCfg.scale === null ? computeNormScale0(candItemInfo.items) : null;
       const manifestForRegret = {
@@ -6634,7 +7162,7 @@ function cmdEvaluate(argv) {
         soft_hurt: { ...softHurtCfg, norm_scale_0: normScale0 },
       };
       const streaksDoc = updateRegretStreaks(null, candItemInfo.items, null, manifestForRegret, 0, true);
-      manifest = commitItemsTx(
+      manifest = commitStateAndLedgerTx(
         manifestPath,
         runDirAbs,
         [
@@ -6651,7 +7179,8 @@ function cmdEvaluate(argv) {
           if (fresh.soft_hurt.scale === null && normScale0 !== null) {
             fresh.soft_hurt.norm_scale_0 = normScale0;
           }
-        }
+        },
+        { paretoIntent: baselineParetoIntent, ledgerIntent: baselineLedgerIntent }
       );
       if (softHurtCfg.mode !== 'off') {
         regretDigest = buildRegretDigest({
@@ -6666,10 +7195,16 @@ function cmdEvaluate(argv) {
         writeRegretDigest(runDirAbs, regretDigest);
       }
     } else {
-      manifest = updateManifestAtomic(manifestPath, (fresh) => {
-        fresh.baseline = baseObj;
-        fresh.incumbent = incObj;
-      });
+      manifest = commitStateAndLedgerTx(
+        manifestPath,
+        runDirAbs,
+        [],
+        (fresh) => {
+          fresh.baseline = baseObj;
+          fresh.incumbent = incObj;
+        },
+        { paretoIntent: baselineParetoIntent, ledgerIntent: baselineLedgerIntent }
+      );
       if (softHurtCfg.mode === 'observe' && candItemInfo.source === 'case_outcomes' && !candItemInfo.exceededCap && candItemInfo.items.length > 0) {
         regretDigest = buildRegretDigest({
           incItems: candItemInfo.items,
@@ -6695,21 +7230,6 @@ function cmdEvaluate(argv) {
       baseGuardMetrics: mergedGuardMetrics,
       incGuardMetrics: mergedGuardMetrics,
     });
-    if (isParetoMode) {
-      withFileLock(`${paretoFrontierPath}.lock`, () => {
-        const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
-        const inserted = pruneAndInsertFrontier(doc, {
-          sha: manifest.baseline_sha,
-          iteration: 0,
-          primary_metric: metric,
-          objectives: candObjectives,
-          pareto_ref: null,
-          recorded_at: nowIso,
-        }, manifest.objectives, PARETO_MAX_FRONTIER);
-        saveParetoFrontier(paretoFrontierPath, inserted.doc);
-      }, { label: 'pareto' });
-    }
-    appendTsvRow(tsvPath, [0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]);
     emitJson({
       status: 'baseline',
       iteration: 0,
@@ -6731,6 +7251,7 @@ function cmdEvaluate(argv) {
   let commitSha = manifest.incumbent.sha;
   let lcKeep = null;
   let regretDigest = null;
+  let paretoKeepMeta = null;
   try {
     if (evalLease) {
       const freshDiskManifest = readJsonFileOrNull(manifestPath);
@@ -6753,7 +7274,7 @@ function cmdEvaluate(argv) {
         settleEvaluating('exhausted', 'repair-lease-lost', { lockHeld: true });
         if (releaseStage4RepairLock) releaseStage4RepairLock();
         if (!noRollback) performRollback(manifest, rollbackOpts);
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', 'repair-lease-lost', 'repair-lease-lost', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'fail', 'repair-lease-lost', 'repair-lease-lost', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({
           status: 'repair-lease-lost',
           stage: 'stage4-cas',
@@ -6772,7 +7293,7 @@ function cmdEvaluate(argv) {
         if (!noRollback) performRollback(manifest, rollbackOpts);
         settleEvaluating('exhausted', 'hook-blocked', { lockHeld: true });
         if (releaseStage4RepairLock) releaseStage4RepairLock();
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({ status: 'hook-blocked', iteration, error: addRes.stderr });
         process.exit(0);
       }
@@ -6782,7 +7303,7 @@ function cmdEvaluate(argv) {
         if (!noRollback) performRollback(manifest, rollbackOpts);
         settleEvaluating('exhausted', 'hook-blocked', { lockHeld: true });
         if (releaseStage4RepairLock) releaseStage4RepairLock();
-        appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description]);
+        appendLedgerRow(manifestPath, runDirAbs, [iteration, nowIso, '-', metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'hook-blocked', description], { parent_sha: manifest.incumbent?.sha || null, from_sha: fromSha, agent_meta: agentMeta });
         emitJson({ status: 'hook-blocked', iteration, error: cmRes.stderr || cmRes.stdout });
         process.exit(0);
       }
@@ -6798,21 +7319,41 @@ function cmdEvaluate(argv) {
         runGit(['update-ref', paretoRef, commitSha], manifest.repo_root);
         runGit(['reset', '--hard', incSha], manifest.repo_root);
       }
-      let frontierMeta = { frontier_size: 0, dominated_removed: 0 };
-      withFileLock(`${paretoFrontierPath}.lock`, () => {
-        const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
-        const inserted = pruneAndInsertFrontier(doc, {
-          sha: commitSha,
-          iteration,
-          primary_metric: metric,
-          objectives: candObjectives,
-          pareto_ref: paretoRef,
-          axis: axisFlag || null,
-          recorded_at: nowIso,
-        }, manifest.objectives, PARETO_MAX_FRONTIER);
-        saveParetoFrontier(paretoFrontierPath, inserted.doc);
-        frontierMeta = { frontier_size: inserted.frontier_size, dominated_removed: inserted.dominated_removed };
-      }, { label: 'pareto' });
+      const tradeoffTx = commitStateAndLedgerTx(
+        manifestPath,
+        runDirAbs,
+        [],
+        null,
+        {
+          returnMeta: true,
+          paretoIntent: {
+            frontier_path: paretoFrontierPath,
+            entry: {
+              sha: commitSha,
+              iteration,
+              primary_metric: metric,
+              objectives: candObjectives,
+              pareto_ref: paretoRef,
+              axis: axisFlag || null,
+              recorded_at: nowIso,
+            },
+            objectives: manifest.objectives,
+            max_frontier: PARETO_MAX_FRONTIER,
+          },
+          ledgerIntent: {
+            tsv_line: formatTsvLine([iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'pareto-tradeoff', description]),
+            iteration,
+            status: 'pareto-tradeoff',
+            ts: nowIso,
+            commit_sha: commitSha,
+            from_sha: fromSha,
+            metric,
+            agent_meta: agentMeta,
+          },
+        }
+      );
+      manifest = tradeoffTx.manifest;
+      const frontierMeta = tradeoffTx.paretoMeta || { frontier_size: 0, dominated_removed: 0 };
       settleEvaluating('exhausted', 'pareto-tradeoff', { lockHeld: true });
       if (releaseStage4RepairLock) releaseStage4RepairLock();
       const simUpdateTradeoff = maybeRecordSim('keep', {
@@ -6822,7 +7363,6 @@ function cmdEvaluate(argv) {
         confirmVal: confirmMetric,
         currDiagnostics: vParsed.diagnostics,
       });
-      appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'pareto-tradeoff', description]);
       emitJson({
         ok: true,
         status: 'pareto-tradeoff',
@@ -6861,6 +7401,33 @@ function cmdEvaluate(argv) {
       timestamp: nowIso,
     };
 
+    const keepParetoIntent = isParetoMode
+      ? {
+          frontier_path: paretoFrontierPath,
+          entry: {
+            sha: commitSha,
+            iteration,
+            primary_metric: metric,
+            objectives: candObjectives,
+            pareto_ref: null,
+            axis: axisFlag || null,
+            recorded_at: nowIso,
+          },
+          objectives: manifest.objectives,
+          max_frontier: PARETO_MAX_FRONTIER,
+        }
+      : null;
+    const keepLedgerIntent = {
+      tsv_line: formatTsvLine([iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'keep', description]),
+      iteration,
+      status: 'keep',
+      ts: nowIso,
+      commit_sha: commitSha,
+      from_sha: fromSha,
+      metric,
+      agent_meta: agentMeta,
+    };
+
     if (shouldPinIncumbentItems(manifest, candItemInfo)) {
       const prevIncItems = manifest.incumbent_items_sha ? loadIncumbentItemsSnapshot(runDirAbs) : null;
       const prevStreaks = loadRegretStreaks(runDirAbs);
@@ -6877,16 +7444,24 @@ function cmdEvaluate(argv) {
           content: JSON.stringify(prevIncItems) + '\n',
         });
       }
-      manifest = commitItemsTx(manifestPath, runDirAbs, txEntries, (fresh) => {
-        fresh.incumbent = nextIncObj;
-        fresh.incumbent_items_source = candItemInfo.source;
-        fresh.last_rejected_base_sha = null;
-        lcKeep = updateLoopControl(fresh, 'keep');
-        if (simAction === 'remove') {
-          lcKeep.last_simplify_iteration = iteration;
-          lcKeep.last_simplify_epoch = Number(fresh.rubric_epoch ?? 1);
-        }
-      });
+      const keepTx = commitStateAndLedgerTx(
+        manifestPath,
+        runDirAbs,
+        txEntries,
+        (fresh) => {
+          fresh.incumbent = nextIncObj;
+          fresh.incumbent_items_source = candItemInfo.source;
+          fresh.last_rejected_base_sha = null;
+          lcKeep = updateLoopControl(fresh, 'keep');
+          if (simAction === 'remove') {
+            lcKeep.last_simplify_iteration = iteration;
+            lcKeep.last_simplify_epoch = Number(fresh.rubric_epoch ?? 1);
+          }
+        },
+        { paretoIntent: keepParetoIntent, ledgerIntent: keepLedgerIntent, returnMeta: true }
+      );
+      manifest = keepTx.manifest;
+      if (keepTx.paretoMeta) paretoKeepMeta = { status: 'keep', ...keepTx.paretoMeta };
       if (softHurtCfg.mode !== 'off') {
         regretDigest = buildRegretDigest({
           incItems: candItemInfo.items,
@@ -6901,15 +7476,23 @@ function cmdEvaluate(argv) {
       }
     } else {
       const prevDiagWasValid = manifest.incumbent?.has_diag !== false && prevDiagnostics;
-      manifest = updateManifestAtomic(manifestPath, (fresh) => {
-        fresh.incumbent = nextIncObj;
-        fresh.last_rejected_base_sha = null;
-        lcKeep = updateLoopControl(fresh, 'keep');
-        if (simAction === 'remove') {
-          lcKeep.last_simplify_iteration = iteration;
-          lcKeep.last_simplify_epoch = Number(fresh.rubric_epoch ?? 1);
-        }
-      });
+      const keepTx = commitStateAndLedgerTx(
+        manifestPath,
+        runDirAbs,
+        [],
+        (fresh) => {
+          fresh.incumbent = nextIncObj;
+          fresh.last_rejected_base_sha = null;
+          lcKeep = updateLoopControl(fresh, 'keep');
+          if (simAction === 'remove') {
+            lcKeep.last_simplify_iteration = iteration;
+            lcKeep.last_simplify_epoch = Number(fresh.rubric_epoch ?? 1);
+          }
+        },
+        { paretoIntent: keepParetoIntent, ledgerIntent: keepLedgerIntent, returnMeta: true }
+      );
+      manifest = keepTx.manifest;
+      if (keepTx.paretoMeta) paretoKeepMeta = { status: 'keep', ...keepTx.paretoMeta };
       if (softHurtCfg.mode === 'observe' && candItemInfo.source === 'case_outcomes' && !candItemInfo.exceededCap && !candItemInfo.hasDuplicateId && candItemInfo.items.length > 0) {
         let oppPrev = null;
         if (prevDiagWasValid) {
@@ -6953,24 +7536,6 @@ function cmdEvaluate(argv) {
     incSha: commitSha,
     incGuardMetrics: mergedGuardMetrics,
   });
-  let paretoKeepMeta = null;
-  if (isParetoMode) {
-    withFileLock(`${paretoFrontierPath}.lock`, () => {
-      const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
-      const inserted = pruneAndInsertFrontier(doc, {
-        sha: commitSha,
-        iteration,
-        primary_metric: metric,
-        objectives: candObjectives,
-        pareto_ref: null,
-        axis: axisFlag || null,
-        recorded_at: nowIso,
-      }, manifest.objectives, PARETO_MAX_FRONTIER);
-      saveParetoFrontier(paretoFrontierPath, inserted.doc);
-      paretoKeepMeta = { status: 'keep', frontier_size: inserted.frontier_size, dominated_removed: inserted.dominated_removed };
-    }, { label: 'pareto' });
-  }
-  appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'keep', description]);
 
   emitJson({
     status: 'keep',
@@ -7089,7 +7654,7 @@ function cmdWorktreePrep(argv) {
   }
 
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized).');
@@ -7182,7 +7747,7 @@ function cmdRepairCheckout(argv) {
   const slug = wtSlug || null;
 
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized).');
@@ -7332,7 +7897,7 @@ function cmdRepairAbandon(argv) {
   const reason = flags.reason !== undefined ? String(flags.reason).trim() : 'abandoned';
 
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const res = withRepairLock(runDirAbs, () => {
@@ -7386,7 +7951,7 @@ function cmdWorktreeClean(argv) {
   }
 
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const outcome = withRepairLock(runDirAbs, () => {
@@ -7502,7 +8067,7 @@ function cmdWorktreeSync(argv) {
   }
 
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     die('RSI run is already closed (finalized).');
@@ -7565,12 +8130,18 @@ function cmdForkPrep(argv) {
     process.exit(0);
   }
   if (!flags.manifest) die('--manifest is required');
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverAllPendingTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   if (manifest.status === 'closed' || manifest.closed_at) {
     emitJson({ ok: false, reason: 'run_already_closed', error: 'Cannot run fork-prep on a closed RSI run.' });
     process.exit(3);
   }
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  if (flags['record-select'] !== undefined) {
+    const forkPreflight = assertAttestWriteReady(manifest, runDirAbs, ATTEST_HMAC_KEY_RAW);
+    if (!forkPreflight.ok) failOnAttestPreflight(forkPreflight);
+  }
   const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
   const lc = ensureLoopControl(manifest);
 
@@ -7616,7 +8187,11 @@ function cmdForkPrep(argv) {
     const deltaCol = (typeof sel.delta === 'number' && Number.isFinite(sel.delta)) ? Number(sel.delta.toFixed(6)) : '-';
     const desc = sanitizeTsvCell(`winner=${safeWinner} kind=${normKind} beat=${beatFlag}`);
     const row = [latestIter, new Date().toISOString(), commitCol, metricCol, deltaCol, '-', '-', '-', 'fork-select', desc];
-    appendTsvRow(tsvPath, row);
+    manifest = appendLedgerRow(manifestPath, runDirAbs, row, {
+      commit_sha: commitCol !== '-' ? bestShaRaw : null,
+      parent_sha: manifest.incumbent?.sha || null,
+      metric: metricCol !== '-' ? metricCol : null,
+    });
     recordedSelectRow = { iteration: latestIter, commit: commitCol, kind: normKind, beat_incumbent: beatFlag === 'true', description: desc };
   }
 
@@ -7789,6 +8364,12 @@ function getEvalAuditBlockReason(manifest) {
 function getSimPublishBlockReason(manifest, critic) {
   const eaBlock = getEvalAuditBlockReason(manifest);
   if (eaBlock) return eaBlock;
+  if (manifest?.repo_root && manifest?.run_dir) {
+    const att = verifyAttestation(manifest, path.resolve(manifest.repo_root, manifest.run_dir), {
+      hmacKey: ATTEST_HMAC_KEY_RAW,
+    });
+    if (isHardAttestFailure(att.code)) return att.code;
+  }
   if (critic && critic._corrupt === true) {
     return 'corrupt-critic-report';
   }
@@ -7809,7 +8390,7 @@ function publishSimForManifest(manifest, opts = {}) {
   const autoConsolidate = Boolean(opts.autoConsolidate);
   const critic = readCriticReport(manifest);
   const blockReason = getSimPublishBlockReason(manifest, critic);
-  const nonOverridable = Boolean(blockReason && blockReason.startsWith('eval-audit-'));
+  const nonOverridable = Boolean(blockReason && (blockReason.startsWith('eval-audit-') || blockReason.startsWith('attest-')));
 
   if (blockReason && (!force || nonOverridable)) {
     const messages = {
@@ -8272,7 +8853,7 @@ function assertSafeInputJsonPath(manifest, rawPath, code, maxBytes) {
   }
   if (
     matchesHoldout(rel, manifest.holdout_patterns || []) ||
-    isProtectedEvalPath(rel) ||
+    isProtectedEvalPathLib(rel, matchesHoldout) ||
     REPAIR_PATCH_REL_RE.test(rel)
   ) {
     deny(`${code}: input path matches protected/holdout/repair pattern`);
@@ -9456,6 +10037,7 @@ function cmdCriticPacket(argv) {
   const actualHead = headRes.status === 0 ? headRes.stdout.trim() : '';
 
   const tamperedFiles = verifyManifestHashes(manifest);
+  const attestCheck = verifyAttestation(manifest, runDirAbs, { hmacKey: ATTEST_HMAC_KEY_RAW });
   const verifierSources = [];
   let remainingVerifierBudget = maxVerifierChars;
   const verifierEntries = [
@@ -9572,6 +10154,8 @@ function cmdCriticPacket(argv) {
     },
     verifier_integrity_ok: tamperedFiles.length === 0,
     tampered_files: tamperedFiles,
+    attest_status: attestCheck.code,
+    env_drift_keys: Array.isArray(attestCheck.env_drift_keys) ? attestCheck.env_drift_keys : [],
     tsv_integrity_ok: tsvCheck.ok,
     tsv_integrity_warnings: tsvCheck.warnings,
     ...(holdoutLedgerStatus ? { holdout_ledger_status: holdoutLedgerStatus } : {}),
@@ -9638,6 +10222,7 @@ function generateBrief(manifest, opts = {}) {
   // Re-verify protected & external evaluator SHA256 hashes
   const tampered = verifyManifestHashes(manifest);
   const verifierIntegrityOk = tampered.length === 0;
+  const attestCheck = verifyAttestation(manifest, runDirAbs, { hmacKey: ATTEST_HMAC_KEY_RAW });
 
   // Parse TSV ledger
   const parsedTsv = parseRsiResultsTsv(tsvPath);
@@ -9681,6 +10266,7 @@ function generateBrief(manifest, opts = {}) {
   linesOut.push(`- **Branch**: \`${manifest.branch}\``);
   linesOut.push(`- **Commit Range**: \`${String(base.sha).slice(0, 12)}\` → \`${String(inc.sha).slice(0, 12)}\``);
   linesOut.push(`- **Verifier SHA256 Integrity**: ${verifierIntegrityOk ? 'PASS (all locked evaluators untouched)' : `FAIL (${tampered.map((t) => t.path).join(', ')})`}`);
+  linesOut.push(`- **Attestation Integrity**: ${attestCheck.ok ? attestCheck.code : `FAIL (${attestCheck.code})`}${Array.isArray(attestCheck.env_drift_keys) && attestCheck.env_drift_keys.length > 0 ? ` (env_drift: ${attestCheck.env_drift_keys.join(', ')})` : ''}`);
   if (!tsvCheck.ok) {
     linesOut.push(`- **TSV Ledger Integrity**: WARN (${tsvCheck.warnings.join('; ')})`);
   }
@@ -10039,6 +10625,7 @@ function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
     cwd: repoRoot,
     encoding: 'buffer',
     maxBuffer: 20 * 1024 * 1024,
+    env: buildSanitizedSubprocessEnv(process.env),
   });
   if (res.status !== 0) {
     throw new Error(`git diff --name-status failed: ${(res.stderr || '').toString('utf8').trim()}`);
@@ -10373,7 +10960,9 @@ function cmdPareto(argv) {
     booleanKeys: ['allow-dirty', 'pretty', 'help'],
   });
   if (!flags.manifest) die('--manifest is required');
-  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  let { manifestPath, manifest } = loadManifest(flags.manifest);
+  const txRec = recoverAllPendingTx(manifestPath);
+  if (txRec.recovered) manifest = txRec.manifest;
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
   const frontierPath = path.join(runDirAbs, manifest.pareto_file || PARETO_FRONTIER_FILE);
 
@@ -10423,35 +11012,144 @@ function cmdPareto(argv) {
       process.exit(3);
     }
   }
-  const resetRes = runGit(['reset', '--hard', target.sha], manifest.repo_root);
-  if (resetRes.status !== 0) {
-    emitJson({ ok: false, reason: 'git_reset_failed', error: (resetRes.stderr || '').trim() });
-    process.exit(1);
+  // Dual-gate read-only attestation preflight BEFORE acquiring locks or git reset --hard
+  const promotePreflight = assertAttestWriteReady(manifest, runDirAbs, ATTEST_HMAC_KEY_RAW);
+  if (!promotePreflight.ok) {
+    failOnAttestPreflight(promotePreflight);
   }
+
   const nowIso = new Date().toISOString();
-  updateManifestAtomic(manifestPath, (fresh) => {
-    fresh.incumbent = {
-      ...(fresh.incumbent || {}),
-      sha: target.sha,
-      metric: target.primary_metric,
-      objectives: target.objectives,
-      iteration: target.iteration ?? fresh.incumbent?.iteration ?? 0,
-      timestamp: nowIso,
-    };
-  });
-  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
-  appendTsvRow(tsvPath, [
-    target.iteration ?? '-',
-    nowIso,
-    target.sha.slice(0, 12),
-    target.primary_metric,
-    '0',
-    '-',
-    'pass',
-    '-',
-    'pareto-promote',
-    `promoted frontier point ${target.sha.slice(0, 12)}`,
-  ]);
+  const releasePromoteRepairLock = acquireNamedLock(repairLockPathForRun(runDirAbs));
+  let promoteFailedPayload = null;
+  let promoteFailedExitCode = 1;
+  let promoteFatalDie = null;
+  try {
+    const blockedRes = withManifestLock(runDirAbs, () => {
+      const fresh = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const pendingKey = findAnyPendingTxKey(fresh);
+      if (pendingKey) {
+        return { fatalDie: { msg: `pending-tx-in-flight: unrecovered ${pendingKey} already present in rsi-manifest.json`, code: 2 } };
+      }
+      reclaimExpiredRepairTokens(fresh, runDirAbs);
+      if (hasLiveEvaluatingToken(runDirAbs)) {
+        return {
+          blocked: true,
+          code: 3,
+          payload: {
+            ok: false,
+            status: 'repair-evaluating-active',
+            reason: 'repair-evaluating-active',
+            error: 'Cannot promote pareto point while a repair evaluation is live.',
+          },
+        };
+      }
+      const inLockPreflight = assertAttestWriteReady(fresh, runDirAbs, ATTEST_HMAC_KEY_RAW);
+      if (!inLockPreflight.ok) {
+        return {
+          blocked: true,
+          code: 1,
+          payload: {
+            ok: false,
+            status: inLockPreflight.code,
+            reason: inLockPreflight.code,
+            error: inLockPreflight.error,
+          },
+        };
+      }
+      const headRes = runGit(['rev-parse', 'HEAD'], fresh.repo_root);
+      const prevSha = headRes.status === 0 ? headRes.stdout.trim() : (fresh.incumbent?.sha || null);
+      const nextIncumbent = {
+        ...(fresh.incumbent || {}),
+        sha: target.sha,
+        metric: target.primary_metric,
+        objectives: target.objectives,
+        iteration: target.iteration ?? fresh.incumbent?.iteration ?? 0,
+        timestamp: nowIso,
+      };
+      const beforeSnapshot = JSON.parse(JSON.stringify(fresh));
+      const draft = JSON.parse(JSON.stringify(fresh));
+      draft.incumbent = nextIncumbent;
+      const promoteIter = target.iteration ?? fresh.incumbent?.iteration ?? 0;
+      const ledgerIntent = buildPreparedLedgerIntent({
+        freshBeforeMutate: beforeSnapshot,
+        draftAfterMutate: draft,
+        runDirAbs,
+        stagedEntries: [],
+        intentInput: {
+          tsv_line: formatTsvLine([
+            target.iteration ?? '-',
+            nowIso,
+            target.sha.slice(0, 12),
+            target.primary_metric,
+            '0',
+            '-',
+            'pass',
+            '-',
+            'pareto-promote',
+            `promoted frontier point ${target.sha.slice(0, 12)}`,
+          ]),
+          iteration: promoteIter,
+          status: 'pareto-promote',
+          ts: nowIso,
+          commit_sha: target.sha,
+          parent_sha: prevSha,
+          from_sha: null,
+          metric: target.primary_metric,
+          agent_meta: null,
+        },
+        hmacKey: ATTEST_HMAC_KEY_RAW,
+        enableHmacOnFirstWrite: Boolean(inLockPreflight.enableHmacOnFirstWrite),
+      });
+      fresh.pending_promote_tx = {
+        tx_id: ledgerIntent.tx_id,
+        target_sha: target.sha,
+        prev_sha: prevSha,
+        next_incumbent: nextIncumbent,
+        ledger_intent: ledgerIntent,
+      };
+      writeFileAtomic(manifestPath, JSON.stringify(fresh, null, 2) + '\n');
+
+      const resetRes = runGit(['reset', '--hard', target.sha], fresh.repo_root);
+      if (resetRes.status !== 0) {
+        const afterHeadRes = runGit(['rev-parse', 'HEAD'], fresh.repo_root);
+        const afterHead = afterHeadRes.status === 0 ? afterHeadRes.stdout.trim() : '';
+        if (prevSha && afterHead === prevSha) {
+          fresh.pending_promote_tx = null;
+          writeFileAtomic(manifestPath, JSON.stringify(fresh, null, 2) + '\n');
+          return {
+            blocked: true,
+            code: 1,
+            payload: { ok: false, reason: 'git_reset_failed', error: (resetRes.stderr || '').trim() },
+          };
+        }
+        return { fatalDie: { msg: `tx-tampered: git reset --hard failed with unexpected HEAD=${afterHead} (prev=${prevSha}, target=${target.sha})`, code: 1 } };
+      }
+
+      maybeInjectFault('post-promote-reset');
+
+      fresh.incumbent = nextIncumbent;
+      fresh.pending_attest_tx = ledgerIntent;
+      fresh.pending_promote_tx = null;
+      writeFileAtomic(manifestPath, JSON.stringify(fresh, null, 2) + '\n');
+      return { blocked: false };
+    });
+    if (blockedRes.fatalDie) {
+      promoteFatalDie = blockedRes.fatalDie;
+    } else if (blockedRes.blocked) {
+      promoteFailedPayload = blockedRes.payload;
+      promoteFailedExitCode = blockedRes.code;
+    }
+  } finally {
+    releasePromoteRepairLock();
+  }
+  if (promoteFatalDie) {
+    die(promoteFatalDie.msg, promoteFatalDie.code);
+  }
+  if (promoteFailedPayload) {
+    emitJson(promoteFailedPayload);
+    process.exit(promoteFailedExitCode);
+  }
+  recoverPendingAttestTx(manifestPath);
   emitJson({
     ok: true,
     promoted_sha: target.sha,
@@ -10471,7 +11169,7 @@ function cmdFinalize(argv) {
   }
   if (!flags.manifest) die('--manifest is required');
   let { manifestPath, manifest } = loadManifest(flags.manifest);
-  const txRec = recoverPendingItemsTx(manifestPath);
+  const txRec = recoverAllPendingTx(manifestPath);
   if (txRec.recovered) manifest = txRec.manifest;
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
 
@@ -10481,6 +11179,18 @@ function cmdFinalize(argv) {
       ok: false,
       status: 'verifier-tampered',
       tampered_files: tampered,
+    });
+    process.exit(1);
+  }
+
+  const attestCheck = verifyAttestation(manifest, runDirAbs, { hmacKey: ATTEST_HMAC_KEY_RAW });
+  const attestBlock = isHardAttestFailure(attestCheck.code) ? attestCheck.code : null;
+  if (attestBlock && !flags.force) {
+    emitJson({
+      ok: false,
+      status: attestBlock,
+      reason: attestBlock,
+      attest: attestCheck,
     });
     process.exit(1);
   }
@@ -10511,7 +11221,23 @@ function cmdFinalize(argv) {
   const ackEvalAuditBypass = Boolean(flags['ack-eval-audit-bypass']);
 
   if (holdoutCmd && !flags['skip-holdout']) {
-    if (evalAuditBlock && !ackEvalAuditBypass) {
+    if (attestBlock) {
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        skipped: true,
+        reason: `blocked-by-${attestBlock}`,
+        ok: false,
+        exit_code: null,
+        timed_out: false,
+        metric: null,
+        guard_passed: false,
+        guard_metrics: {},
+        baseline: null,
+        delta: null,
+        regression: false,
+        runtime_sec: 0,
+      };
+    } else if (evalAuditBlock && !ackEvalAuditBypass) {
       manifest.holdout_result = {
         executed_at: nowIso,
         skipped: true,
@@ -10736,7 +11462,9 @@ function cmdFinalize(argv) {
   const holdoutFailed = Boolean(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
   const holdoutRegression = manifest.holdout_result?.regression === true;
   let validatedSuppressedReason = null;
-  if (evalAuditBlock || manifest.eval_audit_bypassed === true) {
+  if (attestBlock) {
+    validatedSuppressedReason = attestBlock;
+  } else if (evalAuditBlock || manifest.eval_audit_bypassed === true) {
     validatedSuppressedReason = manifest.eval_audit_bypassed === true ? 'eval-audit-bypassed' : evalAuditBlock;
   } else if (criticCorrupt) {
     validatedSuppressedReason = 'corrupt-critic-report';
@@ -11119,7 +11847,7 @@ function cmdAmend(argv) {
   if (!flags.manifest) die('--manifest is required');
   let { manifestPath, manifest } = loadManifest(flags.manifest);
   if (action === 'apply') {
-    const txRec = recoverPendingItemsTx(manifestPath);
+    const txRec = recoverAllPendingTx(manifestPath);
     if (txRec.recovered) manifest = txRec.manifest;
   }
   const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
@@ -11242,15 +11970,26 @@ function cmdAmend(argv) {
     }
   }
 
+  // Dual-gate read-only attestation preflight BEFORE .repair.lock, rescore, git add/commit, token invalidation, or worktree sync
+  const amendPreflight = assertAttestWriteReady(manifest, runDirAbs, ATTEST_HMAC_KEY_RAW);
+  if (!amendPreflight.ok) {
+    failOnAttestPreflight(amendPreflight);
+  }
+
   const releaseAmendRepairLock = acquireNamedLock(repairLockPathForRun(runDirAbs));
   try {
-    const txRecInLock = recoverPendingItemsTx(manifestPath);
+    const txRecInLock = recoverAllPendingTx(manifestPath, { repairLockHeld: true });
     if (txRecInLock.recovered) manifest = txRecInLock.manifest;
     reclaimExpiredRepairTokens(manifest, runDirAbs);
     if (hasLiveEvaluatingToken(runDirAbs)) {
       releaseAmendRepairLock();
       emitJson({ ok: false, status: 'amend-repair-evaluating', error: 'Cannot amend while a repair evaluation is live.' });
       process.exit(1);
+    }
+    const amendInLockPreflight = assertAttestWriteReady(manifest, runDirAbs, ATTEST_HMAC_KEY_RAW);
+    if (!amendInLockPreflight.ok) {
+      releaseAmendRepairLock();
+      failOnAttestPreflight(amendInLockPreflight);
     }
   } catch (err) {
     releaseAmendRepairLock();
@@ -11619,23 +12358,52 @@ function cmdAmend(argv) {
     });
   }
 
-  manifest = commitItemsTx(manifestPath, runDirAbs, amendTxEntries, (fresh) => {
-    fresh.protected_hashes = manifest.protected_hashes || fresh.protected_hashes;
-    fresh.external_tool_hashes = manifest.external_tool_hashes || fresh.external_tool_hashes;
-    if (amendEvalAuditSummary) fresh.eval_audit_summary = amendEvalAuditSummary;
-    if (manifest.swarm_worktrees) fresh.swarm_worktrees = manifest.swarm_worktrees;
-    fresh.baseline = nextBaseline;
-    fresh.incumbent = nextIncumbent;
-    fresh.rubric_epoch = nextRubricEpoch;
-    fresh.incumbent_items_source = newItemsSource;
-    fresh.last_rejected_base_sha = null;
-    if (!fresh.soft_hurt || typeof fresh.soft_hurt !== 'object') {
-      fresh.soft_hurt = { ...amendSoftHurtCfg };
-    }
-    fresh.soft_hurt.norm_scale_0 = fresh.soft_hurt.scale === null ? newNormScale0 : null;
-    fresh.rubric_amendments = Array.isArray(fresh.rubric_amendments) ? fresh.rubric_amendments : [];
-    fresh.rubric_amendments.push(amendmentRecord);
-  });
+  const iterNum = nextIncumbent.iteration ?? 0;
+  const amendLedgerIntent = {
+    tsv_line: formatTsvLine([
+      iterNum,
+      nowIso,
+      amendSha ? amendSha.slice(0, 12) : '-',
+      newIncumbentMetric,
+      rubricDelta !== null ? rubricDelta.toFixed(6) : '0',
+      '-',
+      '-',
+      '-',
+      'amend',
+      `[${entry.id}] ${reason}`,
+    ]),
+    iteration: iterNum,
+    status: 'amend',
+    ts: nowIso,
+    commit_sha: amendSha || manifest.incumbent?.sha || null,
+    from_sha: null,
+    metric: newIncumbentMetric,
+    agent_meta: null,
+  };
+
+  manifest = commitStateAndLedgerTx(
+    manifestPath,
+    runDirAbs,
+    amendTxEntries,
+    (fresh) => {
+      fresh.protected_hashes = manifest.protected_hashes || fresh.protected_hashes;
+      fresh.external_tool_hashes = manifest.external_tool_hashes || fresh.external_tool_hashes;
+      if (amendEvalAuditSummary) fresh.eval_audit_summary = amendEvalAuditSummary;
+      if (manifest.swarm_worktrees) fresh.swarm_worktrees = manifest.swarm_worktrees;
+      fresh.baseline = nextBaseline;
+      fresh.incumbent = nextIncumbent;
+      fresh.rubric_epoch = nextRubricEpoch;
+      fresh.incumbent_items_source = newItemsSource;
+      fresh.last_rejected_base_sha = null;
+      if (!fresh.soft_hurt || typeof fresh.soft_hurt !== 'object') {
+        fresh.soft_hurt = { ...amendSoftHurtCfg };
+      }
+      fresh.soft_hurt.norm_scale_0 = fresh.soft_hurt.scale === null ? newNormScale0 : null;
+      fresh.rubric_amendments = Array.isArray(fresh.rubric_amendments) ? fresh.rubric_amendments : [];
+      fresh.rubric_amendments.push(amendmentRecord);
+    },
+    { ledgerIntent: amendLedgerIntent }
+  );
 
   if (newIncEval.diagnostics) {
     writeFileAtomic(path.join(runDirAbs, 'last_diagnostics.json'), JSON.stringify(newIncEval.diagnostics, null, 2) + '\n');
@@ -11693,28 +12461,13 @@ function cmdAmend(argv) {
         '--invalidate-repairs',
         '--skip-repair-cleanup',
       ],
-      { cwd: manifest.repo_root, encoding: 'utf8' }
+      { cwd: manifest.repo_root, encoding: 'utf8', env: buildSanitizedSubprocessEnv(process.env) }
     );
     if (syncRes.status !== 0) {
       swarmSyncFailed = (syncRes.stderr || syncRes.stdout || '').trim();
     }
   }
   releaseAmendRepairLock();
-
-  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
-  const iterNum = manifest.incumbent.iteration ?? 0;
-  appendTsvRow(tsvPath, [
-    iterNum,
-    nowIso,
-    amendSha ? amendSha.slice(0, 12) : '-',
-    newIncumbentMetric,
-    rubricDelta !== null ? rubricDelta.toFixed(6) : '0',
-    '-',
-    '-',
-    '-',
-    'amend',
-    `[${entry.id}] ${reason}`,
-  ]);
 
   if (swarmSyncFailed) {
     emitJson({
@@ -11735,6 +12488,26 @@ function cmdAmend(argv) {
     manifest_incumbent_sha: manifest.incumbent.sha,
     ...(worktreeSyncErrors.length > 0 ? { worktree_sync_errors: worktreeSyncErrors } : {}),
   });
+}
+
+function cmdVerifyAttest(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'verify-attest',
+    allowedKeys: ['manifest', 'strict', 'json'],
+  });
+  if (flags.help) {
+    printHelp('verify-attest');
+    process.exit(0);
+  }
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const res = verifyAttestation(manifest, runDirAbs, {
+    hmacKey: ATTEST_HMAC_KEY_RAW,
+    strict: Boolean(flags.strict),
+  });
+  emitJson(res);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
 }
 
 const subcmd = process.argv[2];
@@ -11806,6 +12579,9 @@ switch (subcmd) {
   case 'critic-packet':
     cmdCriticPacket(rest);
     break;
+  case 'verify-attest':
+    cmdVerifyAttest(rest);
+    break;
   case 'brief':
     cmdBrief(rest);
     break;
@@ -11816,5 +12592,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {eval-audit|contract|init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|probe|pareto|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {eval-audit|contract|init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|probe|pareto|stage|holdout|critic-packet|verify-attest|brief|amend|finalize} [options]', 64);
 }

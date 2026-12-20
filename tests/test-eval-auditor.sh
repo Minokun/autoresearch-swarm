@@ -341,5 +341,43 @@ else
   pass "evals.md preserves literal AskUserQuestion (no ask_question)"
 fi
 
+printf '\n=== 7. Verify eval-audit.mjs P1/P4 exports & validateOutPath ===\n'
+EA_EXPORTS=$(node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  ALL_CONTROL_PLANE_BASENAMES,
+  PROBE_RESULT_REL_RE,
+  VIEWER_EXTRA_DENY_RE,
+  validateOutPath,
+} from "./scripts/rsi-lib/eval-audit.mjs";
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ar-ea-exp-"));
+const matchesHoldout = (rel, pats) => pats.some((p) => rel.includes(p));
+const prev = process.env.AR_PROTECTED_PATTERNS;
+process.env.AR_PROTECTED_PATTERNS = "secret_fixture";
+try {
+  const checks = {
+    count: ALL_CONTROL_PLANE_BASENAMES.length,
+    unique: new Set(ALL_CONTROL_PLANE_BASENAMES).size,
+    hasAttest: ALL_CONTROL_PLANE_BASENAMES.includes("eval-attest.jsonl"),
+    probeMatch: PROBE_RESULT_REL_RE.test("autoresearch/rsi-x/probes/p1.result.json"),
+    viewerDenyMatch: VIEWER_EXTRA_DENY_RE.test("autoresearch/rsi-x/repairs/r.html"),
+    denyAttest: !validateOutPath(tmp, "autoresearch/rsi-x/eval-attest.jsonl", [], matchesHoldout).ok,
+    denyProbe: !validateOutPath(tmp, "autoresearch/rsi-x/probes/p1.result.json", [], matchesHoldout, { denyAllControlPlane: true }).ok,
+    denyExt: !validateOutPath(tmp, "autoresearch/rsi-x/lineage.txt", [], matchesHoldout, { allowedExts: [".html", ".htm"] }).ok,
+    denyProtHash: !validateOutPath(tmp, "evals/fix.html", [], matchesHoldout, { protectedHashes: { "evals/fix.html": "abc" }, allowedExts: [".html"] }).ok,
+    denyArProt: !validateOutPath(tmp, "data/secret_fixture.html", [], matchesHoldout, { allowedExts: [".html"] }).ok,
+    denyRepairHtml: !validateOutPath(tmp, "autoresearch/rsi-x/repairs/x.html", [], matchesHoldout, { allowedExts: [".html"], extraDenyRe: VIEWER_EXTRA_DENY_RE }).ok,
+    allowHtml: validateOutPath(tmp, "autoresearch/rsi-x/lineage.html", [], matchesHoldout, { allowedExts: [".html", ".htm"], denyAllControlPlane: true, extraDenyRe: VIEWER_EXTRA_DENY_RE }).ok,
+  };
+  console.log(JSON.stringify(checks));
+} finally {
+  if (prev === undefined) delete process.env.AR_PROTECTED_PATTERNS; else process.env.AR_PROTECTED_PATTERNS = prev;
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+')
+assert_js "$EA_EXPORTS" 'data.count === 27 && data.unique === 27 && data.hasAttest && data.probeMatch && data.viewerDenyMatch && data.denyAttest && data.denyProbe && data.denyExt && data.denyProtHash && data.denyArProt && data.denyRepairHtml && data.allowHtml' "eval-audit.mjs exports 27 control-plane basenames, PROBE_RESULT_REL_RE, VIEWER_EXTRA_DENY_RE, and strict validateOutPath"
+
 printf '\n=== Summary: %d/%d passed ===\n' "$PASS" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

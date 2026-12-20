@@ -1087,6 +1087,39 @@ grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && pass "discover/staged-research/rsi wire full-denominator check, holdout record, and closeout-check" \
   || fail "discover/staged-research/rsi missing denominator/holdout/closeout checks"
 
+AGY_P1=$(mktemp -d)
+AGY_P1_IDLE=$(mktemp -d)
+mkdir -p "$AGY_P1/autoresearch/rsi-ap1" "$AGY_P1/holdout" "$AGY_P1/data"
+printf '2026-12-20T00:00:00Z\n' > "$AGY_P1/autoresearch/rsi-ap1/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-ap1","status":"active","scope":["src/**"],"holdout_patterns":["holdout/**"]}\n' "$AGY_P1" > "$AGY_P1/autoresearch/rsi-ap1/rsi-manifest.json"
+printf '{"m":1}\n' > "$AGY_P1/holdout/sealed.json"
+printf '{"m":1}\n' > "$AGY_P1/data/custom_secret.json"
+AGY_P1_W=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_P1/autoresearch/rsi-ap1/eval-attest.jsonl\",\"Content\":\"{}\"}}}" "$AGY_P1")
+AGY_P1_AM1=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-ap1/rsi-manifest.json --agent-meta @holdout/sealed.json\"}}}" "$AGY_P1")
+AGY_P1_AM2=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-ap1/rsi-manifest.json --agent-meta=@holdout/sealed.json\"}}}" "$AGY_P1")
+AGY_P1_AMP=$(AR_PROTECTED_PATTERNS=custom_secret run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-ap1/rsi-manifest.json --agent-meta @data/custom_secret.json\"}}}" "$AGY_P1")
+AGY_P1_CE=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-ap1/rsi-manifest.json --clean-eval --agent-meta @holdout/sealed.json\"}}}" "$AGY_P1")
+AGY_P1_IP=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" evaluate --manifest autoresearch/rsi-ap1/rsi-manifest.json --in-place-eval --out holdout/x.json\"}}}" "$AGY_P1")
+AGY_P1_SJ=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" pareto --manifest autoresearch/rsi-ap1/rsi-manifest.json --strict --json promote --sha abc\"}}}" "$AGY_P1")
+AGY_P1_FE=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"AR_FAULT_ENABLE=1 node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" status\"}}}" "$AGY_P1")
+AGY_P1_EX=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"export AR_ATTEST_HMAC_KEY=bad\"}}}" "$AGY_P1")
+AGY_P1_EP=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"env AR_FAULT_POINT=post-attest-tsv true\"}}}" "$AGY_P1")
+AGY_P1_IFE=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1_IDLE\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"AR_FAULT_ENABLE=1 node \\\"$REPO_ROOT/scripts/fault-bench.mjs\\\"\"}}}" "$AGY_P1_IDLE")
+AGY_P1_IEX=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P1_IDLE\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"export AR_ATTEST_HMAC_KEY=devkey\"}}}" "$AGY_P1_IDLE")
+assert_contains '"deny"' "$AGY_P1_W" "P1 antigravity: denies write to eval-attest.jsonl"
+assert_contains '"deny"' "$AGY_P1_AM1" "P1 antigravity: denies --agent-meta @holdout"
+assert_contains '"deny"' "$AGY_P1_AM2" "P1 antigravity: denies --agent-meta=@holdout"
+assert_contains '"deny"' "$AGY_P1_AMP" "P1 antigravity: denies --agent-meta @<AR_PROTECTED_PATTERNS>"
+assert_contains '"deny"' "$AGY_P1_CE" "P1 antigravity: --clean-eval does not swallow --agent-meta"
+assert_contains '"deny"' "$AGY_P1_IP" "P1 antigravity: --in-place-eval does not swallow --out"
+assert_contains '"ask"' "$AGY_P1_SJ" "P1 antigravity: --strict/--json do not swallow pareto promote"
+assert_contains '"deny"' "$AGY_P1_FE" "P1 antigravity: active-run denies AR_FAULT_ENABLE=1"
+assert_contains '"deny"' "$AGY_P1_EX" "P1 antigravity: active-run denies export AR_ATTEST_HMAC_KEY"
+assert_contains '"deny"' "$AGY_P1_EP" "P1 antigravity: active-run denies env AR_FAULT_POINT"
+assert_contains '"allow"' "$AGY_P1_IFE" "P1 antigravity: idle allows AR_FAULT_* for fault-bench"
+assert_contains '"allow"' "$AGY_P1_IEX" "P1 antigravity: idle allows export AR_ATTEST_HMAC_KEY"
+rm -rf "$AGY_P1" "$AGY_P1_IDLE"
+
 rm -rf "$TMP_SCRIPTS"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"

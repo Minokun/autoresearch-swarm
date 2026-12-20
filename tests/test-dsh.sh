@@ -786,5 +786,54 @@ node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r
   && pass "Wave 3 + eval-audit + Phase 0 + Phase 2B: dsh enforces full guard parity" \
   || fail "Wave 3 + eval-audit + Phase 0 + Phase 2B: dsh check failed (got: $DSH_W3_OUT)"
 
+# P1: DSH eval-attest.jsonl, --agent-meta @path, bool flags, AR_ATTEST_*/AR_FAULT_*
+DSH_P1_OUT=$(node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { evaluateToolCall } = await import(pathToFileURL(process.argv[1]).href);
+const root = process.argv[2];
+const ws = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-p1-"));
+const idle = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-p1-idle-"));
+fs.mkdirSync(path.join(ws, "autoresearch", "rsi-dp1"), { recursive: true });
+fs.mkdirSync(path.join(ws, "holdout"), { recursive: true });
+fs.mkdirSync(path.join(ws, "data"), { recursive: true });
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dp1", ".ar-active"), "2026-12-20T00:00:00Z\n");
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dp1", "rsi-manifest.json"), JSON.stringify({ repo_root: ws, run_dir: "autoresearch/rsi-dp1", status: "active", scope: ["src/**"], holdout_patterns: ["holdout/**"] }));
+fs.writeFileSync(path.join(ws, "holdout", "sealed.json"), "{\"m\":1}\n");
+fs.writeFileSync(path.join(ws, "data", "custom_secret.json"), "{\"m\":1}\n");
+const prevPat = process.env.AR_PROTECTED_PATTERNS;
+const res = {
+  ea_w: evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "rsi-dp1", "eval-attest.jsonl") } })?.decision,
+  am1: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta @holdout/sealed.json` } })?.decision,
+  am2: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta=@holdout/sealed.json` } })?.decision,
+  am_inline: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta '\''{"model":"ok"}'\''` } })?.decision,
+  ce: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --clean-eval --agent-meta @holdout/sealed.json` } })?.decision,
+  ip: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --in-place-eval --out holdout/x.json` } })?.decision,
+  sj: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" pareto --manifest autoresearch/rsi-dp1/rsi-manifest.json --strict --json promote --sha abc` } })?.decision,
+  fe: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `AR_FAULT_ENABLE=1 node "${root}/scripts/rsi-gate.mjs" status` } })?.decision,
+  exp: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: "export AR_ATTEST_HMAC_KEY=bad" } })?.decision,
+  ep: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: "env AR_FAULT_POINT=post-attest-tsv true" } })?.decision,
+  idle_fe: evaluateToolCall({ toolName: "bash", cwd: idle, args: { command: `AR_FAULT_ENABLE=1 node "${root}/scripts/fault-bench.mjs"` } })?.decision,
+  idle_exp: evaluateToolCall({ toolName: "bash", cwd: idle, args: { command: "export AR_ATTEST_HMAC_KEY=devkey" } })?.decision,
+};
+process.env.AR_PROTECTED_PATTERNS = "custom_secret";
+res.am_pat = evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta @data/custom_secret.json` } })?.decision;
+if (prevPat === undefined) delete process.env.AR_PROTECTED_PATTERNS; else process.env.AR_PROTECTED_PATTERNS = prevPat;
+fs.rmSync(ws, { recursive: true, force: true });
+fs.rmSync(idle, { recursive: true, force: true });
+console.log(JSON.stringify(res));
+' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT" 2>&1 || true)
+node -e '
+const r = JSON.parse(process.argv[1]);
+const expect = { ea_w: "deny", am1: "deny", am2: "deny", am_pat: "deny", am_inline: "allow", ce: "deny", ip: "deny", sj: "ask", fe: "deny", exp: "deny", ep: "deny", idle_fe: "allow", idle_exp: "allow" };
+for (const [k, v] of Object.entries(expect)) {
+  if (r[k] !== v) { console.error(k, r[k], "!=", v); process.exit(1); }
+}
+' "$DSH_P1_OUT" \
+  && pass "P1 dsh: eval-attest.jsonl, --agent-meta @path (holdout & AR_PROTECTED_PATTERNS), bool flags, active-run AR_FAULT_*/AR_ATTEST_* block & idle allow" \
+  || fail "P1 dsh check failed (got: $DSH_P1_OUT)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

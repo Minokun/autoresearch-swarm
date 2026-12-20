@@ -1845,6 +1845,116 @@ else
 fi
 rm -rf "$P2_WS"
 
+# P1: 5-host CONTROL_PLANE_FILES / SIBLING_CLI_CONTROL_FILES / bool-flag parity + eval-attest.jsonl + --agent-meta + AR_ATTEST_*/AR_FAULT_*
+TOTAL=$((TOTAL + 1))
+if node - "$REPO_ROOT" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const root = process.argv[2];
+const extractSet = (rel, constName) => {
+  const src = fs.readFileSync(path.join(root, rel), 'utf8');
+  const re = new RegExp(`const\\s+${constName}\\s*=\\s*new\\s+Set\\(\\[([\\s\\S]*?)\\]\\);`);
+  const m = src.match(re);
+  if (!m) throw new Error(`missing ${constName} in ${rel}`);
+  return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+};
+const extractRsiBoolFlags = (rel, constName) => {
+  const src = fs.readFileSync(path.join(root, rel), 'utf8');
+  const re = new RegExp(`const\\s+${constName}\\s*=\\s*\\{[\\s\\S]*?'rsi-gate\\.mjs'\\s*:\\s*new\\s+Set\\(\\[([\\s\\S]*?)\\]\\)`);
+  const m = src.match(re);
+  if (!m) throw new Error(`missing ${constName} rsi-gate.mjs in ${rel}`);
+  return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+};
+const hosts = [
+  ['claude', '.claude/hooks/autoresearch/eval-guard.cjs', '.claude/hooks/autoresearch/lib/eval-guard-bash.cjs', 'CLI_BOOLEAN_FLAGS'],
+  ['codex', 'plugins/autoresearch/hooks/eval-guard.cjs', 'plugins/autoresearch/hooks/lib/eval-guard-bash.cjs', 'CLI_BOOLEAN_FLAGS'],
+  ['antigravity', 'antigravity-plugin/hooks/eval-guard.cjs', 'antigravity-plugin/hooks/lib/eval-guard-bash.cjs', 'CLI_BOOLEAN_FLAGS'],
+  ['devin', 'devin-plugin/hooks/eval-guard.cjs', 'devin-plugin/hooks/eval-guard.cjs', 'DEVIN_CLI_BOOLEAN_FLAGS'],
+  ['dsh', 'dsh-plugin/lib/eval-guard-core.js', 'dsh-plugin/lib/eval-guard-core.js', 'DSH_CLI_BOOLEAN_FLAGS'],
+];
+let refCp = null, refSib = null, refFlags = null;
+for (const [name, cpFile, flagFile, flagConst] of hosts) {
+  const cp = extractSet(cpFile, 'CONTROL_PLANE_FILES');
+  const sib = extractSet(cpFile, 'SIBLING_CLI_CONTROL_FILES');
+  const flags = extractRsiBoolFlags(flagFile, flagConst);
+  if (cp.length !== 27 || !cp.includes('eval-attest.jsonl')) throw new Error(`${name} CONTROL_PLANE_FILES count=${cp.length}`);
+  if (sib.length !== 23 || !sib.includes('eval-attest.jsonl')) throw new Error(`${name} SIBLING_CLI_CONTROL_FILES count=${sib.length}`);
+  for (const req of ['strict', 'json', 'clean-eval', 'in-place-eval']) {
+    if (!flags.includes(req)) throw new Error(`${name} missing bool flag ${req}`);
+  }
+  if (!refCp) { refCp = cp; refSib = sib; refFlags = flags; }
+  else {
+    if (JSON.stringify(cp) !== JSON.stringify(refCp)) throw new Error(`${name} CONTROL_PLANE_FILES mismatch`);
+    if (JSON.stringify(sib) !== JSON.stringify(refSib)) throw new Error(`${name} SIBLING_CLI_CONTROL_FILES mismatch`);
+    if (JSON.stringify(flags) !== JSON.stringify(refFlags)) throw new Error(`${name} bool flags mismatch`);
+  }
+}
+NODE
+then
+  printf '  PASS: %s\n' "P1 parity: all 5 hosts share identical CONTROL_PLANE_FILES (27), SIBLING_CLI_CONTROL_FILES (23), and rsi-gate bool flags"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s\n' "P1 parity: 5-host CONTROL_PLANE_FILES / bool flag parity mismatch"
+  FAIL=$((FAIL + 1))
+fi
+
+P1_WS=$(mktemp -d)
+P1_IDLE=$(mktemp -d)
+mkdir -p "$P1_WS/autoresearch/rsi-p1" "$P1_WS/holdout" "$P1_WS/data" "$P1_WS/src"
+printf '2026-12-20T00:00:00Z\n' > "$P1_WS/autoresearch/rsi-p1/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-p1","status":"active","scope":["src/**"],"holdout_patterns":["holdout/**"]}\n' "$P1_WS" > "$P1_WS/autoresearch/rsi-p1/rsi-manifest.json"
+printf '{"model":"secret"}\n' > "$P1_WS/holdout/sealed.json"
+printf '{"model":"secret"}\n' > "$P1_WS/data/custom_secret.json"
+p1_bash() {
+  local expect="$1" ws="$2" cmd="$3" label="$4" extra_env="${5:-}" out
+  TOTAL=$((TOTAL + 1))
+  if [[ -n "$extra_env" ]]; then
+    out=$(node -e 'process.stdout.write(JSON.stringify({cwd:process.argv[1],tool_name:"Bash",tool_input:{command:process.argv[2]}}))' "$ws" "$cmd" | env "$extra_env" node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  else
+    out=$(node -e 'process.stdout.write(JSON.stringify({cwd:process.argv[1],tool_name:"Bash",tool_input:{command:process.argv[2]}}))' "$ws" "$cmd" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  fi
+  if [[ "$expect" == "allow" ]]; then
+    if [[ -z "$out" || "$out" == *'"permissionDecision":"allow"'* ]]; then
+      printf '  PASS: %s\n' "$label"; PASS=$((PASS + 1))
+    else
+      printf '  FAIL: %s (expected allow, got: %s)\n' "$label" "$out"; FAIL=$((FAIL + 1))
+    fi
+  elif [[ "$out" == *"\"permissionDecision\":\"$expect\""* ]]; then
+    printf '  PASS: %s\n' "$label"; PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s (expected %s, got: %s)\n' "$label" "$expect" "$out"; FAIL=$((FAIL + 1))
+  fi
+}
+P1_EA_W=$(node -e 'process.stdout.write(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/autoresearch/rsi-p1/eval-attest.jsonl",content:"{}"}}))' "$P1_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+TOTAL=$((TOTAL + 1))
+if [[ "$P1_EA_W" == *'"permissionDecision":"deny"'* ]]; then
+  printf '  PASS: %s\n' "P1 Claude: denies Write to eval-attest.jsonl"; PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "P1 Claude: denies Write to eval-attest.jsonl" "$P1_EA_W"; FAIL=$((FAIL + 1))
+fi
+p1_bash "deny" "$P1_WS" "echo '{}' >> autoresearch/rsi-p1/eval-attest.jsonl" "P1 Claude: denies redirect write to eval-attest.jsonl"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --agent-meta @holdout/sealed.json" "P1 Claude: denies --agent-meta @holdout"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --agent-meta=@holdout/sealed.json" "P1 Claude: denies --agent-meta=@holdout"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --agent-meta @data/custom_secret.json" "P1 Claude: denies --agent-meta @<AR_PROTECTED_PATTERNS>" "AR_PROTECTED_PATTERNS=custom_secret"
+p1_bash "allow" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --agent-meta '{\"model\":\"ok\"}'" "P1 Claude: allows inline --agent-meta JSON"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --clean-eval --agent-meta @holdout/sealed.json" "P1 Claude: --clean-eval bool flag does not swallow --agent-meta"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --in-place-eval --out holdout/x.json" "P1 Claude: --in-place-eval bool flag does not swallow --out"
+p1_bash "deny" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" verify-attest --manifest autoresearch/rsi-p1/rsi-manifest.json --strict --json --agent-meta @holdout/sealed.json" "P1 Claude: --strict/--json bool flags do not swallow --agent-meta"
+p1_bash "ask" "$P1_WS" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto --manifest autoresearch/rsi-p1/rsi-manifest.json --json promote --sha abcdef" "P1 Claude: --json bool flag does not swallow pareto promote"
+p1_bash "deny" "$P1_WS" "AR_FAULT_ENABLE=1 node \"$REPO_ROOT/scripts/rsi-gate.mjs\" status" "P1 Claude: active-run denies AR_FAULT_ENABLE=1"
+p1_bash "deny" "$P1_WS" "AR_FAULT_ENABLE=1" "P1 Claude: active-run denies standalone AR_FAULT_ENABLE=1"
+p1_bash "deny" "$P1_WS" "export AR_ATTEST_HMAC_KEY=evil" "P1 Claude: active-run denies export AR_ATTEST_HMAC_KEY"
+p1_bash "deny" "$P1_WS" "env AR_FAULT_POINT=post-attest-tsv node \"$REPO_ROOT/scripts/rsi-gate.mjs\" status" "P1 Claude: active-run denies env AR_FAULT_POINT"
+p1_bash "deny" "$P1_WS" "env -u AR_ATTEST_HMAC_KEY node \"$REPO_ROOT/scripts/rsi-gate.mjs\" status" "P1 Claude: active-run denies env -u AR_ATTEST_HMAC_KEY"
+p1_bash "deny" "$P1_WS" "env AR_ATTEST_HMAC_KEY=" "P1 Claude: active-run denies standalone env AR_ATTEST_HMAC_KEY="
+p1_bash "deny" "$P1_WS" "unset AR_ATTEST_HMAC_KEY" "P1 Claude: active-run denies unset AR_ATTEST_HMAC_KEY"
+p1_bash "deny" "$P1_WS" "sh -c \"export AR_ATTEST_HMAC_KEY=bad\"" "P1 Claude: active-run denies sh -c export AR_ATTEST_HMAC_KEY"
+p1_bash "allow" "$P1_WS" "echo AR_FAULT_ENABLE=1" "P1 Claude: active-run allows echo AR_FAULT_ENABLE=1"
+p1_bash "allow" "$P1_WS" $'cat <<\'EOF\' > src/notes.txt\nexport AR_ATTEST_HMAC_KEY=example\nEOF' "P1 Claude: active-run allows non-shell heredoc mentioning AR_ATTEST_HMAC_KEY"
+p1_bash "allow" "$P1_IDLE" "AR_FAULT_ENABLE=1 AR_FAULT_POINT=post-attest-tsv node \"$REPO_ROOT/scripts/fault-bench.mjs\"" "P1 Claude: idle allows AR_FAULT_* for fault-bench"
+p1_bash "allow" "$P1_IDLE" "export AR_ATTEST_HMAC_KEY=devkey" "P1 Claude: idle allows export AR_ATTEST_HMAC_KEY"
+rm -rf "$P1_WS" "$P1_IDLE"
+
 # ============================================================================
 # Summary
 # ============================================================================

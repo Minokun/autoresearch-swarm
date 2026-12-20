@@ -611,5 +611,26 @@ assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO
 assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"call_mcp_tool","cwd":"%s","tool_input":{"ServerName":"srv","ToolName":"t"}}' "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "Phase 2B: devin blocks unauthorized call_mcp_tool"
 assert_not_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"Skill","cwd":"%s","tool_input":{"skill":"autoresearch:discover"}}' "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "Phase 2B: devin allows builtin autoresearch:discover Skill"
 
+# P1: Devin eval-attest.jsonl, --agent-meta @path, bool flags, AR_ATTEST_*/AR_FAULT_*
+DEVIN_P1="$INSTALL_ROOT/devin-p1"
+DEVIN_P1_IDLE="$INSTALL_ROOT/devin-p1-idle"
+mkdir -p "$DEVIN_P1/autoresearch/rsi-dp1" "$DEVIN_P1/holdout" "$DEVIN_P1/data" "$DEVIN_P1_IDLE"
+printf '2026-12-20T00:00:00Z\n' > "$DEVIN_P1/autoresearch/rsi-dp1/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-dp1","status":"active","scope":["src/**"],"holdout_patterns":["holdout/**"]}\n' "$DEVIN_P1" > "$DEVIN_P1/autoresearch/rsi-dp1/rsi-manifest.json"
+printf '{"m":1}\n' > "$DEVIN_P1/holdout/sealed.json"
+printf '{"m":1}\n' > "$DEVIN_P1/data/custom_secret.json"
+assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s","tool_input":{"file_path":"%s/autoresearch/rsi-dp1/eval-attest.jsonl","content":"{}"}}' "$DEVIN_P1" "$DEVIN_P1" | DEVIN_PROJECT_DIR="$DEVIN_P1" node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "P1 devin: blocks write to eval-attest.jsonl"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta @holdout/sealed.json")" "P1 devin: blocks --agent-meta @holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta=@holdout/sealed.json")" "P1 devin: blocks --agent-meta=@holdout"
+assert_contains '"decision":"block"' "$(AR_PROTECTED_PATTERNS=custom_secret run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --agent-meta @data/custom_secret.json")" "P1 devin: blocks --agent-meta @<AR_PROTECTED_PATTERNS>"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --clean-eval --agent-meta @holdout/sealed.json")" "P1 devin: --clean-eval does not swallow --agent-meta"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" evaluate --manifest autoresearch/rsi-dp1/rsi-manifest.json --in-place-eval --out holdout/x.json")" "P1 devin: --in-place-eval does not swallow --out"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto --manifest autoresearch/rsi-dp1/rsi-manifest.json --strict --json promote --sha abc")" "P1 devin: --strict/--json do not swallow pareto promote"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "AR_FAULT_ENABLE=1 node \"$REPO_ROOT/scripts/rsi-gate.mjs\" status")" "P1 devin: active-run blocks AR_FAULT_ENABLE=1"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "export AR_ATTEST_HMAC_KEY=bad")" "P1 devin: active-run blocks export AR_ATTEST_HMAC_KEY"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_P1" "env AR_FAULT_POINT=post-attest-tsv true")" "P1 devin: active-run blocks env AR_FAULT_POINT"
+assert_eq '{}' "$(run_devin_cmd "$DEVIN_P1_IDLE" "AR_FAULT_ENABLE=1 node \"$REPO_ROOT/scripts/fault-bench.mjs\"")" "P1 devin: idle allows AR_FAULT_* for fault-bench"
+assert_eq '{}' "$(run_devin_cmd "$DEVIN_P1_IDLE" "export AR_ATTEST_HMAC_KEY=devkey")" "P1 devin: idle allows export AR_ATTEST_HMAC_KEY"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

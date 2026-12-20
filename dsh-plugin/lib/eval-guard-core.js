@@ -36,6 +36,7 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'pareto-frontier.json',
   'outcome-contract.json',
   'eval-audit.json',
+  'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
   'external-caps-policy.json',
@@ -65,6 +66,7 @@ const CONTROL_PLANE_FILES = new Set([
   'pareto-frontier.json',
   'outcome-contract.json',
   'eval-audit.json',
+  'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
   'external-caps-policy.json',
@@ -80,6 +82,336 @@ const REDIRECT_RE = /^&?[<>]+[&|]?$/;
 const OUT_REDIRECT_RE = /^(?:\d+&?|&)?>(?:[>|&]?|>>)?$/;
 const IN_REDIRECT_RE = /^(?:\d+)?<(?:&)?$/;
 const GIT_CONFIG_ENV_RE = /^(?:GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)=/;
+const AR_ATTEST_FAULT_ENV_ASSIGN_RE = /^(?:AR_ATTEST_|AR_FAULT_)[A-Za-z0-9_]*=/;
+const AR_ATTEST_FAULT_ENV_NAME_RE = /^(?:AR_ATTEST_|AR_FAULT_)[A-Za-z0-9_]*(?:=|$)/;
+const AR_ATTEST_FAULT_ENV_BARE_RE = /^(?:AR_ATTEST_|AR_FAULT_)[A-Za-z0-9_]*$/;
+const AR_ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const AR_ENV_BUILTIN_SET = new Set(['export', 'declare', 'typeset', 'readonly', 'local']);
+const AR_ENV_WRAPPER_SET = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'sudo', 'if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{']);
+const AR_SUDO_VALUE_OPTS = new Set(['-C', '-D', '-g', '-h', '-p', '-R', '-r', '-T', '-t', '-U', '-u', '--chdir', '--close-from', '--group', '--host', '--prompt', '--role', '--type', '--user']);
+const AR_SHELL_NAMES_SET = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+
+function splitRawShellSegments(command, pathMod) {
+  const segments = [];
+  const substitutions = [];
+  let tokens = [];
+  let token = '';
+  let hasToken = false;
+  let quote = '';
+  let lineStart = true;
+  let heredocs = [];
+  let heredocBody = '';
+  let segShellFed = false;
+
+  const pushToken = () => {
+    if (hasToken || token.length > 0) {
+      tokens.push(token);
+      token = '';
+      hasToken = false;
+    }
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (heredocs.length > 0 && lineStart) {
+      const nl = command.indexOf('\n', i);
+      const end = nl === -1 ? command.length : nl;
+      const line = command.slice(i, end);
+      const cmp = heredocs[0].strip ? line.replace(/^\t+/, '') : line;
+      if (cmp === heredocs[0].word) {
+        if (heredocs[0].shellFed && heredocBody) substitutions.push(heredocBody);
+        heredocs.shift();
+        heredocBody = '';
+      } else {
+        heredocBody += line + '\n';
+      }
+      i = end;
+      lineStart = true;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      if (i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '\n') { i += 1; continue; }
+        if (quote === '"') {
+          if (next === '$' || next === '`' || next === '"' || next === '\\') {
+            token += next;
+            hasToken = true;
+            i += 1;
+            continue;
+          }
+          token += '\\';
+          hasToken = true;
+          continue;
+        }
+        token += next;
+        hasToken = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (!quote) { quote = ch; hasToken = true; }
+      else if (quote === ch) quote = '';
+      else { token += ch; hasToken = true; }
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(' && quote !== "'") {
+      let depth = 1;
+      let inner = '';
+      let iq = '';
+      i += 2;
+      for (; i < command.length && depth > 0; i += 1) {
+        const cur = command[i];
+        if (cur === '\\' && iq !== "'" && i + 1 < command.length) {
+          inner += cur + command[++i];
+        } else if (cur === "'" || cur === '"') {
+          if (!iq) iq = cur;
+          else if (iq === cur) iq = '';
+          inner += cur;
+        } else if (!iq && cur === '(') {
+          depth += 1;
+          inner += cur;
+        } else if (!iq && cur === ')' && --depth === 0) {
+          break;
+        } else {
+          inner += cur;
+        }
+      }
+      i -= 1;
+      substitutions.push(inner);
+      token += '$()';
+      hasToken = true;
+      continue;
+    }
+    if (ch === '`' && quote !== "'") {
+      let inner = '';
+      for (i += 1; i < command.length && command[i] !== '`'; i += 1) {
+        if (command[i] === '\\' && i + 1 < command.length) inner += command[i++] + command[i];
+        else inner += command[i];
+      }
+      substitutions.push(inner);
+      token += '``';
+      hasToken = true;
+      continue;
+    }
+    if (!quote && (ch === ' ' || ch === '\t')) {
+      pushToken();
+      continue;
+    }
+    if (!quote && ch === '#' && !hasToken && !token) {
+      pushSegment();
+      const nl = command.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl;
+      lineStart = true;
+      segShellFed = false;
+      continue;
+    }
+    if (!quote && ch === '&' && command[i + 1] === '>') {
+      pushToken();
+      i += 1;
+      if (command[i + 1] === '>') i += 1;
+      continue;
+    }
+    if (!quote && (ch === '\n' || ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')')) {
+      pushSegment();
+      if (ch === '|' && command[i + 1] === '|') i += 1;
+      if (ch === '&' && command[i + 1] === '&') i += 1;
+      if (ch === '\n') { lineStart = true; segShellFed = false; }
+      continue;
+    }
+    if (!quote && ch === '<' && command[i + 1] === '<' && command[i + 2] !== '<') {
+      pushToken();
+      let next = i + 2;
+      const strip = command[next] === '-';
+      if (strip) next += 1;
+      while (command[next] === ' ' || command[next] === '\t') next += 1;
+      const m = command.slice(next).match(/^(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^ \t\n;|&<>()'"\\])+/);
+      if (m) {
+        const word = m[0].replace(
+          /'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)/g,
+          (_all, sq, dq, esc) => (sq !== undefined ? sq : (dq !== undefined ? dq.replace(/\\([$`"\\])/g, '$1') : (esc || '')))
+        );
+        const endPos = next + m[0].length;
+        const nl = command.indexOf('\n', endPos);
+        const restOfLine = command.slice(endPos, nl === -1 ? command.length : nl);
+        const cmdShell = tokens.some((t) => AR_SHELL_NAMES_SET.has(pathMod.basename(t).toLowerCase()));
+        const pipedShell = /(?:\||&&)\s*(?:\S*\/)?(?:sh|bash|zsh|dash|ksh)\b/.test(restOfLine);
+        heredocs.push({ word, strip, shellFed: cmdShell || pipedShell || segShellFed });
+        i = endPos - 1;
+      } else {
+        i += 1;
+      }
+      lineStart = false;
+      continue;
+    }
+    if (!quote && (ch === '<' || ch === '>')) {
+      pushToken();
+      lineStart = false;
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+    lineStart = false;
+  }
+  pushSegment();
+  return { segments, substitutions };
+}
+
+function detectArAttestFaultEnv(command, pathMod, depth = 0) {
+  if (depth > 6 || typeof command !== 'string' || !command) return false;
+  const { segments, substitutions } = splitRawShellSegments(command, pathMod);
+  for (const sub of substitutions) {
+    if (detectArAttestFaultEnv(sub, pathMod, depth + 1)) return true;
+  }
+  for (const tokens of segments) {
+    let i = 0;
+    let skipSegment = false;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (AR_ENV_ASSIGN_TOKEN_RE.test(tok)) {
+        if (AR_ATTEST_FAULT_ENV_ASSIGN_RE.test(tok)) return true;
+        i += 1;
+        continue;
+      }
+      const cmd = pathMod.basename(tok).toLowerCase();
+      if (AR_ENV_WRAPPER_SET.has(cmd)) {
+        i += 1;
+        if (cmd === 'command') {
+          while (i < tokens.length && tokens[i].startsWith('-')) {
+            const opt = tokens[i++];
+            if (opt === '--') break;
+            if (opt === '-v' || opt === '-V') { skipSegment = true; break; }
+            if (opt === '-p') continue;
+          }
+        } else if (cmd === 'sudo') {
+          while (i < tokens.length && tokens[i].startsWith('-')) {
+            const opt = tokens[i++];
+            if (opt === '--') break;
+            if (AR_SUDO_VALUE_OPTS.has(opt)) i += 1;
+          }
+        } else if (cmd === 'exec') {
+          while (i < tokens.length && tokens[i].startsWith('-')) {
+            const opt = tokens[i++];
+            if (opt === '--') break;
+            if (opt === '-a') i += 1;
+          }
+        } else if (cmd === 'nohup' || cmd === 'time' || cmd === 'builtin') {
+          while (i < tokens.length && tokens[i].startsWith('-')) {
+            const opt = tokens[i++];
+            if (opt === '--') break;
+          }
+        }
+        if (skipSegment) break;
+        continue;
+      }
+      if (cmd === 'env') {
+        i += 1;
+        while (i < tokens.length) {
+          const a = tokens[i];
+          if (a === '--') { i += 1; break; }
+          if (a === '-u' || a === '--unset') {
+            if (i + 1 < tokens.length && AR_ATTEST_FAULT_ENV_BARE_RE.test(tokens[i + 1])) return true;
+            i += 2;
+            continue;
+          }
+          if (a.startsWith('--unset=')) {
+            if (AR_ATTEST_FAULT_ENV_BARE_RE.test(a.slice('--unset='.length))) return true;
+            i += 1;
+            continue;
+          }
+          if (/^-[^-]*u$/.test(a)) {
+            if (i + 1 < tokens.length && AR_ATTEST_FAULT_ENV_BARE_RE.test(tokens[i + 1])) return true;
+            i += 2;
+            continue;
+          }
+          const shortUnset = a.match(/^-[^-]*u(.+)$/);
+          if (shortUnset) {
+            if (AR_ATTEST_FAULT_ENV_BARE_RE.test(shortUnset[1])) return true;
+            i += 1;
+            continue;
+          }
+          if (a === '-S' || a === '--split-string') {
+            if (i + 1 < tokens.length && detectArAttestFaultEnv(tokens[i + 1], pathMod, depth + 1)) return true;
+            i += 2;
+            continue;
+          }
+          if (a.startsWith('--split-string=')) {
+            if (detectArAttestFaultEnv(a.slice('--split-string='.length), pathMod, depth + 1)) return true;
+            i += 1;
+            continue;
+          }
+          if (/^-[^-]*S$/.test(a)) {
+            if (i + 1 < tokens.length && detectArAttestFaultEnv(tokens[i + 1], pathMod, depth + 1)) return true;
+            i += 2;
+            continue;
+          }
+          const shortSplit = a.match(/^-[^-]*S(.+)$/);
+          if (shortSplit) {
+            if (detectArAttestFaultEnv(shortSplit[1], pathMod, depth + 1)) return true;
+            i += 1;
+            continue;
+          }
+          if (a === '-C' || a === '--chdir') { i += 2; continue; }
+          if (a.startsWith('-') && a.length > 1) { i += 1; continue; }
+          if (AR_ENV_ASSIGN_TOKEN_RE.test(a)) {
+            if (AR_ATTEST_FAULT_ENV_ASSIGN_RE.test(a)) return true;
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        continue;
+      }
+      if (AR_ENV_BUILTIN_SET.has(cmd)) {
+        let endOpts = false;
+        for (let j = i + 1; j < tokens.length; j += 1) {
+          const a = tokens[j];
+          if (!endOpts && a === '--') { endOpts = true; continue; }
+          if (!endOpts && a.startsWith('-') && a.length > 1) continue;
+          if (AR_ATTEST_FAULT_ENV_NAME_RE.test(a)) return true;
+        }
+        break;
+      }
+      if (cmd === 'unset') {
+        let endOpts = false;
+        for (let j = i + 1; j < tokens.length; j += 1) {
+          const a = tokens[j];
+          if (!endOpts && a === '--') { endOpts = true; continue; }
+          if (!endOpts && a.startsWith('-') && a.length > 1) continue;
+          if (AR_ATTEST_FAULT_ENV_BARE_RE.test(a)) return true;
+        }
+        break;
+      }
+      if (cmd === 'eval') {
+        if (detectArAttestFaultEnv(tokens.slice(i + 1).join(' '), pathMod, depth + 1)) return true;
+        break;
+      }
+      if (AR_SHELL_NAMES_SET.has(cmd)) {
+        for (let j = i + 1; j < tokens.length; j += 1) {
+          const a = tokens[j];
+          if (a === '--') break;
+          if (!a.startsWith('-')) break;
+          if (a === '-c' || /^-[^-]*c/.test(a)) {
+            if (j + 1 < tokens.length && detectArAttestFaultEnv(tokens[j + 1], pathMod, depth + 1)) return true;
+            break;
+          }
+        }
+        break;
+      }
+      break;
+    }
+  }
+  return false;
+}
 const PATCH_EXES = new Set(['patch', 'gpatch', 'applypatch']);
 const PATCH_OPTS_WITH_VAL = new Set([
   '-p', '--strip', '-i', '--input', '-o', '--output', '-r', '--reject-file',
@@ -2582,6 +2914,7 @@ const DSH_CLI_BOOLEAN_FLAGS = {
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
     'bootstrap-ci', 'eval-audit', 'ack-eval-audit-bypass', 'summary', 'pretty', 'help',
+    'strict', 'json', 'clean-eval', 'in-place-eval',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -2706,6 +3039,12 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
           results.push(checkBashWrite(activeDir, cwd, val));
         } else if (flagName === 'diagnostics' || flagName === 'record-select') {
           results.push(checkBashRead(activeDir, cwd, val));
+        } else if (flagName === 'agent-meta' && val) {
+          const trimmedMeta = val.trimStart();
+          if (trimmedMeta.startsWith('@')) {
+            const metaPath = trimmedMeta.slice(1);
+            if (metaPath) results.push(checkBashRead(activeDir, cwd, metaPath));
+          }
         } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
           results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
         } else if (
@@ -2810,11 +3149,23 @@ function evaluateBashCommand(activeDir, cwd, command, aliasDepth = 0) {
   if (aliasDepth >= 8) {
     return { decision: 'deny', reason: 'Autoresearch eval-guard: git shell alias recursion exceeded depth cap.' };
   }
+  if (activeDir && detectArAttestFaultEnv(command, path)) {
+    return {
+      decision: 'deny',
+      reason: 'Autoresearch eval-guard: setting, exporting, or unsetting AR_ATTEST_*/AR_FAULT_* environment variables is forbidden during an active RSI run.',
+    };
+  }
   const manifest = readOpenManifest(activeDir);
   const segments = shellSegmentsWithEnv(command);
   const results = [];
 
   for (const { tokens: rawWords, envAssignments } of segments) {
+    if (activeDir && envAssignments.some((e) => AR_ATTEST_FAULT_ENV_ASSIGN_RE.test(e))) {
+      return {
+        decision: 'deny',
+        reason: 'Autoresearch eval-guard: setting, exporting, or unsetting AR_ATTEST_*/AR_FAULT_* environment variables is forbidden during an active RSI run.',
+      };
+    }
     const { clean: words, reads: redirReads, writes: redirWrites } = stripRedirects(rawWords);
     for (const r of redirReads) results.push(checkBashRead(activeDir, cwd, r));
     for (const w of redirWrites) results.push(checkBashWrite(activeDir, cwd, w));
