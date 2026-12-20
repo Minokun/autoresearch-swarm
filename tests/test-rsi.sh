@@ -5080,5 +5080,707 @@ if (JSON.parse(missRaw).code !== "attest-sidecar-missing") process.exit(10);
 rm -rf "$R_P1T"
 rm -rf "$R_P1"
 
+printf '\n--- P3 Clean-Copy Eval (Item 3A) Verification ---\n'
+
+# Helper setup for P3 tests
+R_P3=$(mktemp -d)
+P3_EXT=$(mktemp -d)
+mkdir -p "$R_P3/src" "$R_P3/evals" "$R_P3/node_modules/fake-pkg"
+printf 'export const SCORE = 0.5;\nexport const LAT = 100;\n' > "$R_P3/src/algo.js"
+printf 'module.exports = { ok: true };\n' > "$R_P3/node_modules/fake-pkg/index.js"
+printf 'node_modules/\nholdout_private.json\n' > "$R_P3/.gitignore"
+printf '{"secret":"holdout-only-val"}\n' > "$R_P3/holdout_private.json"
+printf '{"golden":"sealed"}\n' > "$R_P3/evals/golden_cache.json"
+cat > "$R_P3/evals/ev.mjs" <<EOF
+import fs from 'node:fs';
+const src = fs.readFileSync('src/algo.js', 'utf8');
+const s = Number(src.match(/SCORE\\s*=\\s*([0-9.]+)/)[1]);
+const lat = Number(src.match(/LAT\\s*=\\s*([0-9.]+)/)[1]);
+const marker = process.env.P3_MARKER_FILE || '';
+if (marker) {
+  fs.writeFileSync(marker, JSON.stringify({
+    cwd: process.cwd(),
+    has_holdout_private: fs.existsSync('holdout_private.json'),
+    has_golden_cache: fs.existsSync('evals/golden_cache.json'),
+    has_node_modules: fs.existsSync('node_modules/fake-pkg/index.js'),
+    nm_is_symlink: fs.existsSync('node_modules') ? fs.lstatSync('node_modules').isSymbolicLink() : false,
+  }));
+}
+console.log(JSON.stringify({ metric: s, guard_passed: true, guard_metrics: { latency_ms: lat } }));
+EOF
+printf 'import fs from "node:fs"; const h = JSON.parse(fs.readFileSync("holdout_private.json","utf8")); console.log(JSON.stringify({metric: h.secret ? 0.9 : 0, guard_passed: true}));\n' > "$R_P3/evals/ho.mjs"
+(cd "$R_P3" && git init -q && git config user.email t@t && git config user.name t && git add .gitignore src/algo.js evals/ev.mjs evals/ho.mjs && git commit -qm init)
+(cd "$R_P3" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p3 --goal "P3 clean eval" --scope "src/**" --metric score --verify "node evals/ev.mjs" --holdout-cmd "node evals/ho.mjs" --protect "holdout_private.json,evals/golden_cache.json" --holdout-id "h-p3" >/dev/null)
+P3_MAN="$R_P3/autoresearch/rsi-p3/rsi-manifest.json"
+(cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --baseline --description base >/dev/null)
+P3_BASE=$(git -C "$R_P3" rev-parse HEAD)
+
+# Make candidate commit (good) and bad commit (out-of-scope) on detached branches
+git -C "$R_P3" checkout -q -b cand-p3-good
+printf 'export const SCORE = 0.8;\nexport const LAT = 90;\n' > "$R_P3/src/algo.js"
+git -C "$R_P3" add src/algo.js && git -C "$R_P3" commit -qm "good p3"
+P3_GOOD_SHA=$(git -C "$R_P3" rev-parse HEAD)
+
+git -C "$R_P3" checkout -q -b cand-p3-worse "$P3_BASE"
+printf 'export const SCORE = 0.3;\nexport const LAT = 120;\n' > "$R_P3/src/algo.js"
+git -C "$R_P3" add src/algo.js && git -C "$R_P3" commit -qm "worse p3"
+P3_WORSE_SHA=$(git -C "$R_P3" rev-parse HEAD)
+
+git -C "$R_P3" checkout -q -b cand-p3-scope "$P3_BASE"
+printf 'export const SCORE = 0.99;\nexport const LAT = 80;\n' > "$R_P3/src/algo.js"
+printf 'oops\n' > "$R_P3/outside.txt"
+git -C "$R_P3" add src/algo.js outside.txt && git -C "$R_P3" commit -qm "scope p3"
+P3_SCOPE_SHA=$(git -C "$R_P3" rev-parse HEAD)
+
+git -C "$R_P3" checkout -q -b cand-p3-new "$P3_BASE"
+printf 'export const SCORE = 0.9;\nexport const LAT = 85;\n' > "$R_P3/src/algo.js"
+printf 'export const X = 1;\n' > "$R_P3/src/new_col.js"
+git -C "$R_P3" add src/algo.js src/new_col.js && git -C "$R_P3" commit -qm "new file p3"
+P3_NEW_SHA=$(git -C "$R_P3" rev-parse HEAD)
+
+git -C "$R_P3" checkout -q -f "$P3_BASE"
+
+# 38a: CLI validation (exit 64) & --in-place-eval --no-rollback escape hatch
+C64_CONFLICT=0; (cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --clean-eval --in-place-eval >/dev/null 2>&1) || C64_CONFLICT=$?
+C64_NOCOMMIT=0; (cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --no-commit >/dev/null 2>&1) || C64_NOCOMMIT=$?
+C64_NORB=0; NORB_MSG=$(cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --no-rollback 2>&1) || C64_NORB=$?
+C64_MAX0=0; (cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --clean-eval-max-copy-bytes 0 >/dev/null 2>&1) || C64_MAX0=$?
+C64_MAXNEG=0; (cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --clean-eval-max-copy-bytes -5 >/dev/null 2>&1) || C64_MAXNEG=$?
+C64_MAXABC=0; (cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_GOOD_SHA" --clean-eval-max-copy-bytes abc >/dev/null 2>&1) || C64_MAXABC=$?
+IP_NORB=$(cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 1 --from-sha "$P3_WORSE_SHA" --in-place-eval --no-rollback --description "inplace norb")
+IP_HAS_03=$(grep -c '0.3' "$R_P3/src/algo.js" || true)
+git -C "$R_P3" checkout -q -- src/algo.js
+node -e '
+const [c1,c2,c3,msg,c4,c5,c6,ipRaw,has03] = process.argv.slice(1);
+if (c1!=="64"||c2!=="64"||c3!=="64"||c4!=="64"||c5!=="64"||c6!=="64") process.exit(1);
+if (!msg.includes("--in-place-eval --no-rollback")) process.exit(2);
+if (JSON.parse(ipRaw).status !== "discard" || has03 !== "1") process.exit(3);
+' "$C64_CONFLICT" "$C64_NOCOMMIT" "$C64_NORB" "$NORB_MSG" "$C64_MAX0" "$C64_MAXNEG" "$C64_MAXABC" "$IP_NORB" "$IP_HAS_03" \
+  && pass "38a: CLI rejects conflicting/invalid clean-eval flags (exit 64) and --in-place-eval --no-rollback works" \
+  || fail "38a failed ($C64_CONFLICT/$C64_NOCOMMIT/$C64_NORB/$C64_MAX0/$C64_MAXNEG/$C64_MAXABC)"
+
+# 38b: Sealed-holdout --from-sha succeeds without copying untracked holdout/golden into evalWtPath, dep dir symlink works, and repo_root holdout tamper is still detected
+P3_MARKER="$P3_EXT/marker.json"
+EVAL_38B=$(cd "$R_P3" && P3_MARKER_FILE="$P3_MARKER" node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 2 --from-sha "$P3_GOOD_SHA" --description "clean sealed")
+ATTEST_38B=0; (cd "$R_P3" && node "$RSI_GATE" verify-attest --manifest "$P3_MAN" --strict >/dev/null 2>&1) || ATTEST_38B=$?
+P3_HEAD2=$(git -C "$R_P3" rev-parse HEAD)
+# Branch non-conflicting candidates off current incumbent HEAD for tamper & 3B scope checks
+git -C "$R_P3" checkout -q -b cand-p3-post "$P3_HEAD2"
+printf 'export const SCORE = 0.82;\nexport const LAT = 88;\n' > "$R_P3/src/algo.js"
+git -C "$R_P3" add src/algo.js && git -C "$R_P3" commit -qm "post good"
+P3_POST_SHA=$(git -C "$R_P3" rev-parse HEAD)
+git -C "$R_P3" checkout -q -b cand-p3-scope2 "$P3_HEAD2"
+printf 'export const SCORE = 0.99;\nexport const LAT = 80;\n' > "$R_P3/src/algo.js"
+printf 'oops\n' > "$R_P3/outside.txt"
+git -C "$R_P3" add src/algo.js outside.txt && git -C "$R_P3" commit -qm "scope2 p3"
+P3_SCOPE2_SHA=$(git -C "$R_P3" rev-parse HEAD)
+git -C "$R_P3" checkout -q -f "$P3_HEAD2"
+# Now tamper untracked holdout_private.json on repo_root and confirm verifier-tampered
+printf '{"secret":"TAMPERED"}\n' > "$R_P3/holdout_private.json"
+TAMPER_38B=$(cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 3 --from-sha "$P3_POST_SHA" --description "tampered holdout")
+printf '{"secret":"holdout-only-val"}\n' > "$R_P3/holdout_private.json"
+node -e '
+const fs = require("fs");
+const [evRaw, mPath, attRc, tampRaw, nmSentinel, evalBase] = process.argv.slice(1);
+const ev = JSON.parse(evRaw);
+const mk = JSON.parse(fs.readFileSync(mPath, "utf8"));
+const tp = JSON.parse(tampRaw);
+if (ev.status !== "keep" || attRc !== "0") process.exit(1);
+if (!mk.cwd.includes("/.autoresearch-worktrees/_eval/rsi-p3/eval-")) process.exit(2);
+if (mk.has_holdout_private !== false || mk.has_golden_cache !== false) process.exit(3);
+if (mk.has_node_modules !== true || mk.nm_is_symlink !== true) process.exit(4);
+if (!fs.existsSync(nmSentinel)) process.exit(5);
+if (fs.existsSync(evalBase)) process.exit(6);
+if (tp.status !== "verifier-tampered") process.exit(7);
+' "$EVAL_38B" "$P3_MARKER" "$ATTEST_38B" "$TAMPER_38B" "$R_P3/node_modules/fake-pkg/index.js" "$R_P3/.autoresearch-worktrees/_eval" \
+  && pass "38b: sealed-holdout --from-sha excludes untracked holdout/golden from evalWtPath, symlinks node_modules safely, verifies on repo_root, and verify-attest --strict passes" \
+  || fail "38b failed ($EVAL_38B | $TAMPER_38B)"
+
+# 38c & 38d: clean-eval-holdout-overlap, clean-eval-link-policy-violation (scope overlap + symlink), and 3B hard reject (scope-violation)
+SCOPE_38D=$(cd "$R_P3" && node "$RSI_GATE" evaluate --manifest "$P3_MAN" --iteration 4 --from-sha "$P3_SCOPE2_SHA" --description "3B rejected")
+R_P3POL=$(mktemp -d)
+mkdir -p "$R_P3POL/src" "$R_P3POL/evals" "$R_P3POL/holdout"
+printf 'export const S = 0.5;\n' > "$R_P3POL/src/a.js"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$R_P3POL/holdout/h_ev.mjs"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$R_P3POL/evals/ev.mjs"
+(cd "$R_P3POL" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+# Overlap holdout_patterns
+(cd "$R_P3POL" && node "$RSI_GATE" init --run-dir autoresearch/rsi-ho --goal g --scope "src/**" --metric score --verify "node holdout/h_ev.mjs" --holdout "holdout/**" >/dev/null)
+(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-ho/rsi-manifest.json --baseline >/dev/null)
+git -C "$R_P3POL" checkout -q -b c-ho
+printf 'export const S = 0.6;\n' > "$R_P3POL/src/a.js"
+git -C "$R_P3POL" add src/a.js && git -C "$R_P3POL" commit -qm c
+SHA_HO=$(git -C "$R_P3POL" rev-parse HEAD)
+git -C "$R_P3POL" checkout -q -f HEAD~1
+HO_OV_RC=0; HO_OV_OUT=$(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-ho/rsi-manifest.json --iteration 1 --from-sha "$SHA_HO" 2>&1) || HO_OV_RC=$?
+# Overlap manifest.scope
+(cd "$R_P3POL" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sc --goal g --scope "evals/**" --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sc/rsi-manifest.json --baseline >/dev/null)
+SC_OV_RC=0; SC_OV_OUT=$(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sc/rsi-manifest.json --iteration 1 --from-sha "$SHA_HO" 2>&1) || SC_OV_RC=$?
+# Symlinked untracked protected path + verifier too large
+printf 'helper\n' > "$P3_EXT/real_helper.txt"
+ln -s "$P3_EXT/real_helper.txt" "$R_P3POL/evals/sym_helper.txt"
+printf 'evals/sym_helper.txt\nevals/big_helper.bin\n' > "$R_P3POL/.gitignore"
+dd if=/dev/zero bs=2048 count=1 2>/dev/null | tr '\0' 'x' > "$R_P3POL/evals/big_helper.bin"
+git -C "$R_P3POL" add .gitignore && git -C "$R_P3POL" commit -qm gi
+BASE_POL2=$(git -C "$R_P3POL" rev-parse HEAD)
+git -C "$R_P3POL" checkout -q -b c-pol2
+printf 'export const S = 0.7;\n' > "$R_P3POL/src/a.js"
+git -C "$R_P3POL" add src/a.js && git -C "$R_P3POL" commit -qm c2
+SHA_POL2=$(git -C "$R_P3POL" rev-parse HEAD)
+git -C "$R_P3POL" checkout -q -f "$BASE_POL2"
+(cd "$R_P3POL" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sym --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" --protect "evals/sym_helper.txt" >/dev/null)
+(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sym/rsi-manifest.json --baseline >/dev/null)
+SYM_RC=0; SYM_OUT=$(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sym/rsi-manifest.json --iteration 1 --from-sha "$SHA_POL2" 2>&1) || SYM_RC=$?
+cat > "$R_P3POL/evals/ev_big.mjs" <<'EOF'
+import fs from 'node:fs';
+const st = fs.lstatSync('evals/big_helper.bin');
+const s = Number(fs.readFileSync('src/a.js', 'utf8').match(/S\s*=\s*([0-9.]+)/)[1]);
+console.log(JSON.stringify({ metric: s, guard_passed: !st.isSymbolicLink() && st.size === 2048 }));
+EOF
+git -C "$R_P3POL" add evals/ev_big.mjs && git -C "$R_P3POL" commit -qm evbig
+BASE_BIG=$(git -C "$R_P3POL" rev-parse HEAD)
+git -C "$R_P3POL" checkout -q -b c-big
+printf 'export const S = 0.8;\n' > "$R_P3POL/src/a.js"
+git -C "$R_P3POL" add src/a.js && git -C "$R_P3POL" commit -qm cbig
+SHA_BIG=$(git -C "$R_P3POL" rev-parse HEAD)
+git -C "$R_P3POL" checkout -q -f "$BASE_BIG"
+(cd "$R_P3POL" && node "$RSI_GATE" init --run-dir autoresearch/rsi-big --goal g --scope "src/**" --metric score --verify "node evals/ev_big.mjs" --protect "evals/big_helper.bin" >/dev/null)
+(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-big/rsi-manifest.json --baseline >/dev/null)
+BIG_RC=0; BIG_OUT=$(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-big/rsi-manifest.json --iteration 1 --from-sha "$SHA_BIG" --clean-eval-max-copy-bytes 512 2>&1) || BIG_RC=$?
+BIG_OK=$(cd "$R_P3POL" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-big/rsi-manifest.json --iteration 2 --from-sha "$SHA_BIG" --clean-eval-max-copy-bytes 4096)
+node -e '
+const [s3b, hoRc, hoOut, scRc, scOut, symRc, symOut, bigRc, bigOut, bigOk] = process.argv.slice(1);
+if (JSON.parse(s3b).status !== "scope-violation") process.exit(1);
+if (hoRc !== "1" || JSON.parse(hoOut).status !== "clean-eval-holdout-overlap") process.exit(2);
+if (scRc !== "1" || JSON.parse(scOut).status !== "clean-eval-link-policy-violation") process.exit(3);
+if (symRc !== "1" || JSON.parse(symOut).status !== "clean-eval-link-policy-violation") process.exit(4);
+if (bigRc !== "1" || JSON.parse(bigOut).status !== "clean-eval-verifier-too-large") process.exit(5);
+if (JSON.parse(bigOk).status !== "keep") process.exit(6);
+' "$SCOPE_38D" "$HO_OV_RC" "$HO_OV_OUT" "$SC_OV_RC" "$SC_OV_OUT" "$SYM_RC" "$SYM_OUT" "$BIG_RC" "$BIG_OUT" "$BIG_OK" \
+  && pass "38c/38d/38e: holdout-overlap, scope-overlap/symlink link-policy-violation, verifier-too-large, copy-only success, and 3B scope-violation hard reject" \
+  || fail "38c/38d/38e failed"
+rm -rf "$R_P3POL"
+
+# 38f: soft_hurt.mode='enforce' captures repair patch from evalWtPath and leaves repo_root clean
+R_P3SH=$(mktemp -d)
+mkdir -p "$R_P3SH/src" "$R_P3SH/evals"
+printf '{"c1":0.5,"c2":0.8,"c3":0.7}\n' > "$R_P3SH/src/cfg.json"
+cat > "$R_P3SH/evals/ev.mjs" <<'EOF'
+import fs from 'node:fs';
+const c = JSON.parse(fs.readFileSync('src/cfg.json', 'utf8'));
+const items = Object.entries(c).map(([id, score]) => ({ id, score, passed: score >= 0.6 }));
+const metric = items.reduce((a, b) => a + b.score, 0) / items.length;
+console.log(JSON.stringify({ metric, guard_passed: true, diagnostics: { item_scores: items } }));
+EOF
+(cd "$R_P3SH" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P3SH" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sh --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" --soft-hurt-mode enforce --soft-hurt-max-count 0 --soft-hurt-margin 0.01 --soft-hurt-repair-max 1 >/dev/null)
+SH_MAN="$R_P3SH/autoresearch/rsi-sh/rsi-manifest.json"
+(cd "$R_P3SH" && node "$RSI_GATE" evaluate --manifest "$SH_MAN" --baseline >/dev/null)
+SH_BASE=$(git -C "$R_P3SH" rev-parse HEAD)
+git -C "$R_P3SH" checkout -q -b sh-cand
+printf '{"c1":0.9,"c2":0.7,"c3":0.7}\n' > "$R_P3SH/src/cfg.json"
+git -C "$R_P3SH" add src/cfg.json && git -C "$R_P3SH" commit -qm "sh cand"
+SH_CAND=$(git -C "$R_P3SH" rev-parse HEAD)
+git -C "$R_P3SH" checkout -q -f "$SH_BASE"
+SH_RES=$(cd "$R_P3SH" && node "$RSI_GATE" evaluate --manifest "$SH_MAN" --iteration 1 --from-sha "$SH_CAND" --description "soft hurt repair")
+SH_DIRTY=$(git -C "$R_P3SH" status --porcelain -- src/)
+SH_TOK=$(node -e 'console.log(JSON.parse(process.argv[1]).repair_token || "")' "$SH_RES")
+CO_RES=$(cd "$R_P3SH" && node "$RSI_GATE" repair-checkout --manifest "$SH_MAN" --token "$SH_TOK")
+node -e '
+const fs = require("fs");
+const [shRaw, dirty, coRaw, cfgPath] = process.argv.slice(1);
+const sh = JSON.parse(shRaw);
+const co = JSON.parse(coRaw);
+if (sh.status !== "repair-requested" || !sh.repair_token) process.exit(1);
+if (dirty.trim() !== "") process.exit(2);
+if (!co.ok) process.exit(3);
+const patched = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+if (patched.c1 !== 0.9 || patched.c2 !== 0.7) process.exit(4);
+' "$SH_RES" "$SH_DIRTY" "$CO_RES" "$R_P3SH/src/cfg.json" \
+  && pass "38f: soft_hurt.mode='enforce' captures repair patch from evalWtPath while keeping repo_root clean" \
+  || fail "38f failed ($SH_RES)"
+rm -rf "$R_P3SH"
+
+# 38g: Stage 4 clean-eval-merge-blocked (untracked collision + tracked overlap)
+R_P3MB=$(mktemp -d)
+mkdir -p "$R_P3MB/src" "$R_P3MB/evals"
+printf 'export const S = 0.5;\n' > "$R_P3MB/src/algo.js"
+cat > "$R_P3MB/evals/ev.mjs" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const s = Number(fs.readFileSync('src/algo.js', 'utf8').match(/S\s*=\s*([0-9.]+)/)[1]);
+if (process.env.MUTATE_REPO_ROOT) {
+  fs.writeFileSync(path.join(process.env.MUTATE_REPO_ROOT, 'src/algo.js'), 'export const S = 0.42;\n');
+}
+console.log(JSON.stringify({ metric: s, guard_passed: true }));
+EOF
+(cd "$R_P3MB" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P3MB" && node "$RSI_GATE" init --run-dir autoresearch/rsi-mb --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+MB_MAN="$R_P3MB/autoresearch/rsi-mb/rsi-manifest.json"
+(cd "$R_P3MB" && node "$RSI_GATE" evaluate --manifest "$MB_MAN" --baseline >/dev/null)
+MB_BASE=$(git -C "$R_P3MB" rev-parse HEAD)
+git -C "$R_P3MB" checkout -q -b mb-cand
+printf 'export const S = 0.9;\n' > "$R_P3MB/src/algo.js"
+printf 'export const N = 1;\n' > "$R_P3MB/src/new_col.js"
+git -C "$R_P3MB" add src/algo.js src/new_col.js && git -C "$R_P3MB" commit -qm "mb cand"
+MB_CAND=$(git -C "$R_P3MB" rev-parse HEAD)
+git -C "$R_P3MB" checkout -q -f "$MB_BASE"
+printf 'user-untracked\n' > "$R_P3MB/src/new_col.js"
+MB_UNT=$(cd "$R_P3MB" && node "$RSI_GATE" evaluate --manifest "$MB_MAN" --iteration 1 --from-sha "$MB_CAND" --description "untracked collision")
+MB_UNT_BODY=$(cat "$R_P3MB/src/new_col.js")
+rm -f "$R_P3MB/src/new_col.js"
+MB_TRK=$(cd "$R_P3MB" && MUTATE_REPO_ROOT="$R_P3MB" node "$RSI_GATE" evaluate --manifest "$MB_MAN" --iteration 2 --from-sha "$MB_CAND" --description "tracked overlap")
+MB_HEAD=$(git -C "$R_P3MB" rev-parse HEAD)
+node -e '
+const fs = require("fs");
+const [untRaw, untBody, trkRaw, head, base, evalBase, tsv] = process.argv.slice(1);
+const u = JSON.parse(untRaw);
+const t = JSON.parse(trkRaw);
+if (u.ok !== false || u.status !== "clean-eval-merge-blocked" || u.reason !== "untracked-overlap") process.exit(1);
+if (untBody.trim() !== "user-untracked") process.exit(2);
+if (t.ok !== false || t.status !== "clean-eval-merge-blocked" || t.reason !== "tracked-overlap") process.exit(3);
+if (head !== base || fs.existsSync(evalBase)) process.exit(4);
+const rows = fs.readFileSync(tsv, "utf8");
+if ((rows.match(/\tclean-eval-merge-blocked\t/g) || []).length !== 2) process.exit(5);
+' "$MB_UNT" "$MB_UNT_BODY" "$MB_TRK" "$MB_HEAD" "$MB_BASE" "$R_P3MB/.autoresearch-worktrees/_eval" "$R_P3MB/autoresearch/rsi-mb/rsi-results.tsv" \
+  && pass "38g: clean-eval-merge-blocked handles untracked collision and tracked overlap safely without touching repo_root" \
+  || fail "38g failed ($MB_UNT | $MB_TRK)"
+rm -rf "$R_P3MB"
+
+# 38h: git merge --ff-only failure (clean-eval-ff-failed) & post-merge hook non-zero (ff_hook_warning roll-forward)
+R_P3FF=$(mktemp -d)
+mkdir -p "$R_P3FF/src" "$R_P3FF/evals" "$R_P3FF/.githooks"
+printf 'export const S = 0.5;\n' > "$R_P3FF/src/algo.js"
+printf 'import fs from "node:fs"; const s = Number(fs.readFileSync("src/algo.js","utf8").match(/S\\s*=\\s*([0-9.]+)/)[1]); console.log(JSON.stringify({metric:s,guard_passed:true}));\n' > "$R_P3FF/evals/ev.mjs"
+(cd "$R_P3FF" && git init -q && git config user.email t@t && git config user.name t && git add src evals && git commit -qm init)
+(cd "$R_P3FF" && node "$RSI_GATE" init --run-dir autoresearch/rsi-ff --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+FF_MAN="$R_P3FF/autoresearch/rsi-ff/rsi-manifest.json"
+(cd "$R_P3FF" && node "$RSI_GATE" evaluate --manifest "$FF_MAN" --baseline >/dev/null)
+FF_BASE=$(git -C "$R_P3FF" rev-parse HEAD)
+FF_BRANCH=$(git -C "$R_P3FF" rev-parse --abbrev-ref HEAD)
+git -C "$R_P3FF" checkout -q -b ff-cand
+printf 'export const S = 0.85;\n' > "$R_P3FF/src/algo.js"
+git -C "$R_P3FF" add src/algo.js && git -C "$R_P3FF" commit -qm "ff cand"
+FF_CAND=$(git -C "$R_P3FF" rev-parse HEAD)
+git -C "$R_P3FF" checkout -q -f "$FF_BRANCH"
+# Install reference-transaction hook that rejects prepared updates to refs/heads/* (allows detached evalWtPath commit)
+cat > "$R_P3FF/.githooks/reference-transaction" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "prepared" ]; then
+  while read -r old new ref; do
+    case "$ref" in
+      refs/heads/*) echo "blocked branch update" >&2; exit 1 ;;
+    esac
+  done
+fi
+exit 0
+EOF
+chmod +x "$R_P3FF/.githooks/reference-transaction"
+git -C "$R_P3FF" config core.hooksPath "$R_P3FF/.githooks"
+FF_FAIL=$(cd "$R_P3FF" && node "$RSI_GATE" evaluate --manifest "$FF_MAN" --iteration 1 --from-sha "$FF_CAND" --description "ff fail")
+FF_FAIL_HEAD=$(git -C "$R_P3FF" rev-parse HEAD)
+FF_FAIL_DIRTY=$(git -C "$R_P3FF" status --porcelain -- src/)
+rm -f "$R_P3FF/.githooks/reference-transaction"
+# Use a PATH git shim so `merge --ff-only` genuinely exits 1 AFTER advancing HEAD to commitSha (tests ff_hook_warning roll-forward)
+REAL_GIT=$(command -v git)
+mkdir -p "$R_P3FF/.fakebin"
+cat > "$R_P3FF/.fakebin/git" <<EOF
+#!/usr/bin/env bash
+"$REAL_GIT" "\$@"
+RC=\$?
+if [ "\$1" = "merge" ] && [ "\$2" = "--ff-only" ] && [ "\$RC" -eq 0 ]; then
+  echo "simulated post-merge hook failure" >&2
+  exit 1
+fi
+exit "\$RC"
+EOF
+chmod +x "$R_P3FF/.fakebin/git"
+FF_WARN=$(cd "$R_P3FF" && PATH="$R_P3FF/.fakebin:$PATH" node "$RSI_GATE" evaluate --manifest "$FF_MAN" --iteration 2 --from-sha "$FF_CAND" --description "ff warn")
+FF_WARN_HEAD=$(git -C "$R_P3FF" rev-parse HEAD)
+node -e '
+const fs = require("fs");
+const [failRaw, failHead, failDirty, base, warnRaw, warnHead, manPath, evalBase] = process.argv.slice(1);
+const f = JSON.parse(failRaw);
+const w = JSON.parse(warnRaw);
+const m = JSON.parse(fs.readFileSync(manPath, "utf8"));
+if (f.ok !== false || f.status !== "clean-eval-ff-failed" || failHead !== base || failDirty.trim() !== "") process.exit(1);
+if (w.status !== "keep" || !w.ff_hook_warning || !w.ff_hook_warning.includes("simulated post-merge")) process.exit(2);
+if (warnHead !== w.commit || m.incumbent.sha !== w.commit) process.exit(3);
+if (fs.existsSync(evalBase)) process.exit(4);
+' "$FF_FAIL" "$FF_FAIL_HEAD" "$FF_FAIL_DIRTY" "$FF_BASE" "$FF_WARN" "$FF_WARN_HEAD" "$FF_MAN" "$R_P3FF/.autoresearch-worktrees/_eval" \
+  && pass "38h: ff-only recovery handles clean-eval-ff-failed (HEAD===incSha, clean src/) and ff_hook_warning roll-forward (HEAD===commitSha)" \
+  || fail "38h failed ($FF_FAIL | $FF_WARN)"
+rm -rf "$R_P3FF"
+
+# 38i: live eval survives worktree-clean --all, cross-host GC respects max(300s, lease_sec), symlink targets stay intact
+R_P3GC=$(mktemp -d)
+mkdir -p "$R_P3GC/src" "$R_P3GC/evals" "$R_P3GC/real_nm" "$R_P3GC/real_extra"
+printf 'nm-keep\n' > "$R_P3GC/real_nm/sentinel.txt"
+printf 'extra-keep\n' > "$R_P3GC/real_extra/sentinel2.txt"
+printf 'export const S = 0.5;\n' > "$R_P3GC/src/algo.js"
+printf 'console.log(JSON.stringify({metric:0.5,guard_passed:true}));\n' > "$R_P3GC/evals/ev.mjs"
+(cd "$R_P3GC" && git init -q && git config user.email t@t && git config user.name t && git add src evals && git commit -qm init)
+(cd "$R_P3GC" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p3gc --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+GC_MAN="$R_P3GC/autoresearch/rsi-p3gc/rsi-manifest.json"
+(cd "$R_P3GC" && node "$RSI_GATE" evaluate --manifest "$GC_MAN" --baseline >/dev/null)
+sleep 30 &
+LIVE_PID=$!
+node -e '
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const [repoRoot, livePidStr] = process.argv.slice(1);
+const livePid = Number(livePidStr);
+const evalDir = path.join(repoRoot, ".autoresearch-worktrees", "_eval", "rsi-p3gc");
+fs.mkdirSync(evalDir, { recursive: true });
+const now = Date.now();
+const entries = [
+  { name: "eval-1-live", host: os.hostname(), pid: livePid, ageSec: 999, lease_sec: 10 },
+  { name: "eval-2-dead", host: os.hostname(), pid: 999999, ageSec: 1, lease_sec: 10, link: true },
+  { name: "eval-3-xhost-young-min", host: "other-host-a", pid: 123, ageSec: 200, lease_sec: 120 },
+  { name: "eval-4-xhost-young-lease", host: "other-host-b", pid: 123, ageSec: 400, lease_sec: 600 },
+  { name: "eval-5-xhost-old-lease", host: "other-host-c", pid: 123, ageSec: 650, lease_sec: 600 },
+  { name: "eval-6-xhost-old-min", host: "other-host-d", pid: 123, ageSec: 320, lease_sec: 120 },
+];
+for (const e of entries) {
+  const dir = path.join(evalDir, e.name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(`${dir}.owner.json`, JSON.stringify({
+    host: e.host, pid: e.pid, started_at: new Date(now - e.ageSec * 1000).toISOString(), lease_sec: e.lease_sec, iter: 1, nonce: "deadbeef",
+  }));
+  if (e.link) {
+    fs.symlinkSync(path.join(repoRoot, "real_nm"), path.join(dir, "node_modules"), "dir");
+    fs.symlinkSync(path.join(repoRoot, "real_extra"), path.join(dir, "extra_link"), "dir");
+    fs.writeFileSync(`${dir}.links.json`, JSON.stringify(["node_modules"]));
+  }
+}
+' "$R_P3GC" "$LIVE_PID"
+(cd "$R_P3GC" && node "$RSI_GATE" worktree-clean --manifest "$GC_MAN" --all >/dev/null)
+kill "$LIVE_PID" 2>/dev/null || true
+wait "$LIVE_PID" 2>/dev/null || true
+node -e '
+const fs = require("fs");
+const path = require("path");
+const repoRoot = process.argv[1];
+const evalDir = path.join(repoRoot, ".autoresearch-worktrees", "_eval", "rsi-p3gc");
+for (const keep of ["eval-1-live", "eval-3-xhost-young-min", "eval-4-xhost-young-lease"]) {
+  if (!fs.existsSync(path.join(evalDir, keep))) process.exit(1);
+}
+for (const gone of ["eval-2-dead", "eval-5-xhost-old-lease", "eval-6-xhost-old-min"]) {
+  if (fs.existsSync(path.join(evalDir, gone))) process.exit(2);
+}
+if (!fs.existsSync(path.join(repoRoot, "real_nm", "sentinel.txt"))) process.exit(3);
+if (!fs.existsSync(path.join(repoRoot, "real_extra", "sentinel2.txt"))) process.exit(4);
+' "$R_P3GC" \
+  && pass "38i: live eval & unexpired cross-host max(300s,lease_sec) survive worktree-clean --all; dead/expired reclaimed without deleting symlink targets" \
+  || fail "38i failed"
+rm -rf "$R_P3GC"
+
+# 38j: pareto-tradeoff via --from-sha updates pareto_ref and leaves repo_root untouched
+R_P3PAR=$(mktemp -d)
+mkdir -p "$R_P3PAR/src" "$R_P3PAR/evals"
+printf '{"acc":0.8,"lat":100}\n' > "$R_P3PAR/src/cfg.json"
+printf 'import fs from "node:fs"; const c = JSON.parse(fs.readFileSync("src/cfg.json","utf8")); console.log(JSON.stringify({metric:c.acc,guard_passed:true,objectives:{acc:c.acc,lat:c.lat}}));\n' > "$R_P3PAR/evals/ev.mjs"
+(cd "$R_P3PAR" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+(cd "$R_P3PAR" && node "$RSI_GATE" init --run-dir autoresearch/rsi-par --goal g --scope "src/**" --metric acc --direction higher_is_better --objective pareto --pareto-metric lat:lower_is_better --verify "node evals/ev.mjs" >/dev/null)
+PAR_MAN="$R_P3PAR/autoresearch/rsi-par/rsi-manifest.json"
+(cd "$R_P3PAR" && node "$RSI_GATE" evaluate --manifest "$PAR_MAN" --baseline >/dev/null)
+PAR_BASE=$(git -C "$R_P3PAR" rev-parse HEAD)
+git -C "$R_P3PAR" checkout -q -b par-cand
+printf '{"acc":0.75,"lat":50}\n' > "$R_P3PAR/src/cfg.json"
+git -C "$R_P3PAR" add src/cfg.json && git -C "$R_P3PAR" commit -qm "tradeoff cand"
+PAR_CAND=$(git -C "$R_P3PAR" rev-parse HEAD)
+git -C "$R_P3PAR" checkout -q -f "$PAR_BASE"
+printf 'keep-me\n' > "$R_P3PAR/user_note.txt"
+PAR_RES=$(cd "$R_P3PAR" && node "$RSI_GATE" evaluate --manifest "$PAR_MAN" --iteration 1 --from-sha "$PAR_CAND" --description "pareto tradeoff")
+PAR_HEAD=$(git -C "$R_P3PAR" rev-parse HEAD)
+PAR_ATTEST_RC=0; (cd "$R_P3PAR" && node "$RSI_GATE" verify-attest --manifest "$PAR_MAN" --strict >/dev/null 2>&1) || PAR_ATTEST_RC=$?
+PAR_REF=$(node -e 'console.log(JSON.parse(process.argv[1]).pareto_ref || "")' "$PAR_RES")
+PAR_REF_EXISTS=0; git -C "$R_P3PAR" rev-parse --verify "$PAR_REF" >/dev/null 2>&1 || PAR_REF_EXISTS=$?
+node -e '
+const fs = require("fs");
+const [parRaw, head, base, attRc, refRc, notePath, cfgPath, evalBase] = process.argv.slice(1);
+const p = JSON.parse(parRaw);
+if (p.status !== "pareto-tradeoff" || !p.pareto_ref || refRc !== "0") process.exit(1);
+if (head !== base || attRc !== "0") process.exit(2);
+if (fs.readFileSync(notePath, "utf8").trim() !== "keep-me") process.exit(3);
+if (JSON.parse(fs.readFileSync(cfgPath, "utf8")).acc !== 0.8) process.exit(4);
+if (fs.existsSync(evalBase)) process.exit(5);
+' "$PAR_RES" "$PAR_HEAD" "$PAR_BASE" "$PAR_ATTEST_RC" "$PAR_REF_EXISTS" "$R_P3PAR/user_note.txt" "$R_P3PAR/src/cfg.json" "$R_P3PAR/.autoresearch-worktrees/_eval" \
+  && pass "38j: pareto-tradeoff via --from-sha updates pareto_ref, passes verify-attest --strict, and leaves repo_root untouched" \
+  || fail "38j failed ($PAR_RES)"
+rm -rf "$R_P3PAR"
+
+# 38k: rename overlap (clean-eval-merge-blocked) & rename abort restore (clean-eval-ff-failed) require --no-renames
+R_P3RN=$(mktemp -d)
+mkdir -p "$R_P3RN/src" "$R_P3RN/evals" "$R_P3RN/.githooks"
+cat > "$R_P3RN/src/old.js" <<'EOF'
+export const LINE_01 = 1;
+export const LINE_02 = 2;
+export const LINE_03 = 3;
+export const LINE_04 = 4;
+export const LINE_05 = 5;
+export const LINE_06 = 6;
+export const LINE_07 = 7;
+export const LINE_08 = 8;
+export const SCORE = 0.5;
+EOF
+cat > "$R_P3RN/evals/ev.mjs" <<'EOF'
+import fs from 'node:fs';
+const p = fs.existsSync('src/new.js') ? 'src/new.js' : 'src/old.js';
+const s = Number(fs.readFileSync(p, 'utf8').match(/SCORE\s*=\s*([0-9.]+)/)[1]);
+console.log(JSON.stringify({ metric: s, guard_passed: true }));
+EOF
+(cd "$R_P3RN" && git init -q && git config user.email t@t && git config user.name t && git add src evals && git commit -qm init)
+RN_BASE=$(git -C "$R_P3RN" rev-parse HEAD)
+RN_BR=$(git -C "$R_P3RN" rev-parse --abbrev-ref HEAD)
+git -C "$R_P3RN" checkout -q -b rn-cand
+git -C "$R_P3RN" mv src/old.js src/new.js
+node -e 'const fs=require("fs"); const p=process.argv[1]; fs.writeFileSync(p, fs.readFileSync(p,"utf8").replace("0.5","0.9"));' "$R_P3RN/src/new.js"
+git -C "$R_P3RN" add src/new.js && git -C "$R_P3RN" commit -qm "rename old to new"
+RN_CAND=$(git -C "$R_P3RN" rev-parse HEAD)
+git -C "$R_P3RN" checkout -q -f "$RN_BR"
+# Subcase 1: src/old.js dirty in initial_tracked_dirty -> must trigger clean-eval-merge-blocked (tracked-overlap: ["src/old.js"])
+printf '// dirty user comment\n' >> "$R_P3RN/src/old.js"
+(cd "$R_P3RN" && node "$RSI_GATE" init --allow-dirty --run-dir autoresearch/rsi-rn1 --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+RN1_MAN="$R_P3RN/autoresearch/rsi-rn1/rsi-manifest.json"
+(cd "$R_P3RN" && node "$RSI_GATE" evaluate --manifest "$RN1_MAN" --baseline >/dev/null)
+RN1_RES=$(cd "$R_P3RN" && node "$RSI_GATE" evaluate --manifest "$RN1_MAN" --iteration 1 --from-sha "$RN_CAND" --description "rename overlap")
+# Subcase 2: clean repo_root + reference-transaction abort on ff-only -> must restore src/old.js and remove src/new.js
+git -C "$R_P3RN" checkout -q -- src/old.js
+(cd "$R_P3RN" && node "$RSI_GATE" init --run-dir autoresearch/rsi-rn2 --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+RN2_MAN="$R_P3RN/autoresearch/rsi-rn2/rsi-manifest.json"
+(cd "$R_P3RN" && node "$RSI_GATE" evaluate --manifest "$RN2_MAN" --baseline >/dev/null)
+cat > "$R_P3RN/.githooks/reference-transaction" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "prepared" ]; then
+  while read -r old new ref; do
+    case "$ref" in
+      refs/heads/*) echo "blocked rename update" >&2; exit 1 ;;
+    esac
+  done
+fi
+exit 0
+EOF
+chmod +x "$R_P3RN/.githooks/reference-transaction"
+git -C "$R_P3RN" config core.hooksPath "$R_P3RN/.githooks"
+RN2_RES=$(cd "$R_P3RN" && node "$RSI_GATE" evaluate --manifest "$RN2_MAN" --iteration 1 --from-sha "$RN_CAND" --description "rename ff abort")
+RN2_DIRTY=$(git -C "$R_P3RN" status --porcelain -- src/)
+RN2_HEAD=$(git -C "$R_P3RN" rev-parse HEAD)
+node -e '
+const fs = require("fs");
+const path = require("path");
+const [r1Raw, r2Raw, r2Dirty, r2Head, base, root] = process.argv.slice(1);
+const r1 = JSON.parse(r1Raw);
+const r2 = JSON.parse(r2Raw);
+if (r1.ok !== false || r1.status !== "clean-eval-merge-blocked" || r1.reason !== "tracked-overlap") process.exit(1);
+if (!Array.isArray(r1.tracked_overlaps) || !r1.tracked_overlaps.includes("src/old.js")) process.exit(2);
+if (r2.ok !== false || r2.status !== "clean-eval-ff-failed" || r2Head !== base) process.exit(3);
+if (r2Dirty.trim() !== "") process.exit(4);
+if (!fs.existsSync(path.join(root, "src/old.js")) || fs.existsSync(path.join(root, "src/new.js"))) process.exit(5);
+' "$RN1_RES" "$RN2_RES" "$RN2_DIRTY" "$RN2_HEAD" "$RN_BASE" "$R_P3RN" \
+  && pass "38k: --no-renames catches rename src/old.js overlap (clean-eval-merge-blocked) and restores src/old.js + removes src/new.js on ff-only abort" \
+  || fail "38k failed ($RN1_RES | $RN2_RES | dirty=$RN2_DIRTY)"
+rm -rf "$R_P3RN"
+
+rm -rf "$R_P3" "$P3_EXT"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Section 39: P4 Read-Only Lineage Visual Viewer
+# ─────────────────────────────────────────────────────────────────────────────
+R_P4=$(mktemp -d)
+P4_OUT=$(mktemp -d)
+mkdir -p "$R_P4/src/many" "$R_P4/evals" "$R_P4/golden" "$R_P4/ground_truth" "$R_P4/eval_set" "$R_P4/test_labels" "$R_P4/custom_sec"
+printf '{"v":1}\n' > "$R_P4/src/cfg.json"
+printf 'bracket v1\n' > "$R_P4/src/[a].txt"
+printf 'star v1\n' > "$R_P4/src/star*.txt"
+printf 'sibling v1\n' > "$R_P4/src/a.txt"
+printf '<html>fixture v1</html>\n' > "$R_P4/src/protected.html"
+printf 'MOVED_SRC_V1\n' > "$R_P4/src/moved_src.txt"
+printf 'SECRET_GOLDEN_V1\n' > "$R_P4/golden/g.txt"
+printf 'SECRET_GT_V1\n' > "$R_P4/ground_truth/gt.txt"
+printf 'SECRET_EVAL_SET_V1\n' > "$R_P4/eval_set/es.txt"
+printf 'SECRET_TEST_LABELS_V1\n' > "$R_P4/test_labels/tl.txt"
+printf 'SECRET_AR_PAT_V1\n' > "$R_P4/custom_sec/cs.txt"
+printf 'import fs from "node:fs"; const c = JSON.parse(fs.readFileSync("src/cfg.json","utf8")); console.log(JSON.stringify({metric:c.v * 0.5,guard_passed:true}));\n' > "$R_P4/evals/ev.mjs"
+(cd "$R_P4" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm "gen0")
+P4_MAN="$R_P4/autoresearch/rsi-p4/rsi-manifest.json"
+(cd "$R_P4" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p4 --goal "p4 viewer" --scope "src/**" --metric score --direction higher_is_better --verify "node evals/ev.mjs" --holdout-cmd "echo SUPER_SECRET_HOLDOUT_CMD_P4" >/dev/null)
+# Pin src/protected.html in protected_hashes & inject XSS module name; keep holdout_patterns empty!
+node -e '
+const fs = require("fs");
+const crypto = require("crypto");
+const mp = process.argv[1];
+const m = JSON.parse(fs.readFileSync(mp, "utf8"));
+const h = crypto.createHash("sha256").update(fs.readFileSync(process.argv[2])).digest("hex");
+m.module = "p4\"><script>alert(1)</script>";
+m.holdout_patterns = [];
+m.protected_hashes["src/protected.html"] = h;
+fs.writeFileSync(mp, JSON.stringify(m, null, 2) + "\n");
+' "$P4_MAN" "$R_P4/src/protected.html"
+
+# Baseline (iter 0)
+(cd "$R_P4" && node "$RSI_GATE" evaluate --manifest "$P4_MAN" --baseline >/dev/null)
+
+# 39a (partial): baseline == incumbent + viewer --help
+P4_HELP_RC=0; (cd "$R_P4" && node "$RSI_GATE" viewer --help >/dev/null) || P4_HELP_RC=$?
+P4_EQ_RES=$(cd "$R_P4" && node "$RSI_GATE" viewer --manifest "$P4_MAN")
+node -e '
+const r = JSON.parse(process.argv[1]);
+if (process.argv[2] !== "0" || !r.ok || r.rows !== 1) process.exit(1);
+' "$P4_EQ_RES" "$P4_HELP_RC" \
+  && pass "39a: viewer --help exits 0 and handles baseline==incumbent cleanly" \
+  || fail "39a failed ($P4_EQ_RES)"
+
+# Add >500 changed files + XSS in diff + glob chars + rename into golden/ + protected/eval-set/AR_PROTECTED_PATTERNS
+node -e '
+const fs = require("fs");
+const path = require("path");
+const root = process.argv[1];
+for (let i = 0; i < 510; i++) {
+  fs.writeFileSync(path.join(root, "src/many", `f_${String(i).padStart(4,"0")}.txt`), `val-${i}\n`);
+}
+' "$R_P4"
+printf '{"v":2,"xss":"<script>alert(2)</script><img src=x onerror=alert(3)>","q":"'\''\\\""}\n' > "$R_P4/src/cfg.json"
+printf 'bracket v2\n' > "$R_P4/src/[a].txt"
+printf 'star v2\n' > "$R_P4/src/star*.txt"
+printf 'sibling v2\n' > "$R_P4/src/a.txt"
+P4_KEEP_RES=$(cd "$R_P4" && TZ=UTC node "$RSI_GATE" evaluate --manifest "$P4_MAN" --iteration 1 --description 'keep "onerror=alert(4)" <script>x</script>')
+# Simulate protected/holdout/rename/control-plane changes in a follow-up commit so git diff baseline..incumbent covers all excluded categories
+git -C "$R_P4" mv src/moved_src.txt golden/from_src.txt
+printf 'SECRET_GOLDEN_V2\n' > "$R_P4/golden/g.txt"
+printf 'SECRET_GT_V2\n' > "$R_P4/ground_truth/gt.txt"
+printf 'SECRET_EVAL_SET_V2\n' > "$R_P4/eval_set/es.txt"
+printf 'SECRET_TEST_LABELS_V2\n' > "$R_P4/test_labels/tl.txt"
+printf 'SECRET_AR_PAT_V2\n' > "$R_P4/custom_sec/cs.txt"
+printf '<html>fixture v2</html>\n' > "$R_P4/src/protected.html"
+mkdir -p "$R_P4/autoresearch/rsi-p4/repairs" "$R_P4/autoresearch/rsi-p4/probes"
+printf 'SECRET_REPAIR_PATCH_V2\n' > "$R_P4/autoresearch/rsi-p4/repairs/r1.patch"
+printf 'ignored-attest\n' > "$R_P4/autoresearch/rsi-p4/eval-attest.jsonl"
+git -C "$R_P4" add -A -- src/protected.html golden/g.txt golden/from_src.txt ground_truth/gt.txt eval_set/es.txt test_labels/tl.txt custom_sec/cs.txt autoresearch/rsi-p4/repairs/r1.patch autoresearch/rsi-p4/eval-attest.jsonl
+git -C "$R_P4" commit -qm "add excluded changes"
+# Point manifest incumbent.sha to HEAD temporarily (and add a synthetic env_drift_keys entry copy via separate manifest clone for 39e)
+P4_HEAD2=$(git -C "$R_P4" rev-parse HEAD)
+P4_DIFF_MAN="$R_P4/autoresearch/rsi-p4/viewer-diff-manifest.json"
+node -e '
+const fs = require("fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+m.incumbent.sha = process.argv[3];
+fs.writeFileSync(process.argv[2], JSON.stringify(m, null, 2) + "\n");
+' "$P4_MAN" "$P4_DIFF_MAN" "$P4_HEAD2"
+
+# Restore protected.html / attest integrity? No, evaluate already ran on clean repo; run viewer with AR_PROTECTED_PATTERNS and max-diff-chars=200000
+P4_VIEW_RES=$(cd "$R_P4" && AR_PROTECTED_PATTERNS="custom_sec/**" node "$RSI_GATE" viewer --manifest "$P4_DIFF_MAN" --max-diff-chars 200000)
+P4_HTML="$R_P4/autoresearch/rsi-p4/lineage.html"
+P4_BYTES=$(node -e '
+const fs = require("fs");
+const [resRaw, htmlPath] = process.argv.slice(1);
+const r = JSON.parse(resRaw);
+const html = fs.readFileSync(htmlPath, "utf8");
+if (!r.ok || r.diff_safe_paths < 510 || r.diff_batches < 9) { console.error("bad stats", r); process.exit(1); }
+if (r.diff_redacted_paths < 7) { console.error("bad redacted count", r); process.exit(2); }
+if (!html.includes("default-src \x27none\x27; style-src \x27unsafe-inline\x27; img-src data:;")) { console.error("missing CSP"); process.exit(3); }
+if (html.toLowerCase().includes("<script")) { console.error("found <script"); process.exit(4); }
+if (html.includes("SUPER_SECRET_HOLDOUT_CMD_P4")) { console.error("holdout_cmd leaked"); process.exit(5); }
+for (const leak of ["SECRET_GOLDEN_V2","SECRET_GT_V2","SECRET_EVAL_SET_V2","SECRET_TEST_LABELS_V2","SECRET_AR_PAT_V2","SECRET_REPAIR_PATCH_V2","ignored-attest","a/autoresearch/rsi-p4/eval-attest.jsonl","golden/from_src.txt","src/protected.html","onerror=alert(3)>","onerror=alert(4)\""]) {
+  if (html.includes(leak)) { console.error("LEAK:", leak); process.exit(6); }
+}
+if (!html.includes("bracket v2") || !html.includes("star v2")) { console.error("glob literal diff missing"); process.exit(7); }
+if (html.includes("&amp;amp;")) { console.error("double escaped"); process.exit(8); }
+console.log(r.bytes);
+' "$P4_VIEW_RES" "$P4_HTML") \
+  && pass "39b/39c: XSS escaped, zero <script>, strict CSP, holdout/protected/AR_PROTECTED_PATTERNS/rename/repairs redacted, glob chars literal, ARG_MAX >500 files batched (bytes=${P4_BYTES})" \
+  || fail "39b/39c failed ($P4_VIEW_RES)"
+
+# 39c truncation test (--max-diff-chars 1200)
+P4_TRUNC_RES=$(cd "$R_P4" && AR_PROTECTED_PATTERNS="custom_sec/**" node "$RSI_GATE" viewer --manifest "$P4_DIFF_MAN" --out "autoresearch/rsi-p4/trunc.htm" --max-diff-chars 1200)
+node -e '
+const fs = require("fs");
+const r = JSON.parse(process.argv[1]);
+if (!r.ok || r.diff_truncated !== true || r.diff_chars > 1200 || !fs.existsSync(r.out_path)) process.exit(1);
+' "$P4_TRUNC_RES" \
+  && pass "39c-trunc: --max-diff-chars truncates diff cleanly and allows .htm output" \
+  || fail "39c-trunc failed ($P4_TRUNC_RES)"
+
+# 39d: --out deny matrix (all 27 control-plane basenames, probes/*.result.json, repairs/*.html, protected_hashes .html, non-.html, outside repo, dangling symlink escape, dangling repairs symlink, symlink to protected .html)
+ln -s "$P4_OUT/dangling-target.html" "$R_P4/autoresearch/rsi-p4/dangling-out.html"
+ln -s "$R_P4/autoresearch/rsi-p4/repairs/nonexistent.html" "$R_P4/autoresearch/rsi-p4/dangling-rep.html"
+ln -s "$R_P4/src/protected.html" "$R_P4/autoresearch/rsi-p4/link-prot.html"
+node -e '
+const { spawnSync } = require("child_process");
+const path = require("path");
+const { pathToFileURL } = require("url");
+(async () => {
+  const gate = process.argv[1];
+  const root = process.argv[2];
+  const man = process.argv[3];
+  const extOut = process.argv[4];
+  const eaMod = await import(pathToFileURL(path.join(path.dirname(gate), "rsi-lib/eval-audit.mjs")).href);
+  const cpNames = eaMod.ALL_CONTROL_PLANE_BASENAMES;
+  if (cpNames.length !== 27) { console.error("expected 27 cp names, got", cpNames.length); process.exit(1); }
+  if (cpNames.includes("lineage.html")) { console.error("lineage.html must not be control-plane"); process.exit(2); }
+  const denyList = [
+    ...cpNames.map((n) => `autoresearch/rsi-p4/${n}`),
+    "autoresearch/rsi-p4/probes/p1.result.json",
+    "autoresearch/rsi-p4/repairs/r1.html",
+    "src/protected.html",
+    "autoresearch/rsi-p4/notes.txt",
+    path.join(extOut, "escape.html"),
+    "autoresearch/rsi-p4/dangling-out.html",
+    "autoresearch/rsi-p4/dangling-rep.html",
+    "autoresearch/rsi-p4/link-prot.html",
+  ];
+  for (const target of denyList) {
+    const r = spawnSync(process.execPath, [gate, "viewer", "--manifest", man, "--out", target], { cwd: root, encoding: "utf8" });
+    if (r.status === 0) { console.error("SHOULD DENY:", target, r.stdout); process.exit(3); }
+  }
+  const badMax = spawnSync(process.execPath, [gate, "viewer", "--manifest", man, "--max-diff-chars", "-5"], { cwd: root, encoding: "utf8" });
+  if (badMax.status !== 64) { console.error("expected 64 for negative max-diff-chars, got", badMax.status); process.exit(4); }
+})().catch((e) => { console.error(e); process.exit(9); });
+' "$RSI_GATE" "$R_P4" "$P4_MAN" "$P4_OUT" \
+  && pass "39d: --out deny matrix blocks all 27 control-plane files, probes/*.result.json, repairs/*.html, protected_hashes .html, non-.html, outside repo, and symlink escapes; invalid --max-diff-chars exits 64" \
+  || fail "39d failed"
+
+# 39e: Tamper banner + env_drift_keys marker rendering
+R_P4T=$(mktemp -d)
+mkdir -p "$R_P4T/src" "$R_P4T/evals"
+printf '{"v":1}\n' > "$R_P4T/src/cfg.json"
+printf 'import fs from "node:fs"; const c = JSON.parse(fs.readFileSync("src/cfg.json","utf8")); console.log(JSON.stringify({metric:c.v * 0.5,guard_passed:true}));\n' > "$R_P4T/evals/ev.mjs"
+(cd "$R_P4T" && git init -q && git config user.email t@t && git config user.name t && git add -A && git commit -qm init)
+P4T_MAN="$R_P4T/autoresearch/rsi-t/rsi-manifest.json"
+(cd "$R_P4T" && node "$RSI_GATE" init --run-dir autoresearch/rsi-t --goal g --scope "src/**" --metric score --direction higher_is_better --verify "node evals/ev.mjs" >/dev/null)
+(cd "$R_P4T" && TZ=UTC node "$RSI_GATE" evaluate --manifest "$P4T_MAN" --baseline >/dev/null)
+printf '{"v":2}\n' > "$R_P4T/src/cfg.json"
+(cd "$R_P4T" && TZ=America/New_York node "$RSI_GATE" evaluate --manifest "$P4T_MAN" --iteration 1 --description "drift row" >/dev/null)
+# First confirm valid + env_drift_keys rendered in banner and SVG marker
+P4T_OK_RES=$(cd "$R_P4T" && node "$RSI_GATE" viewer --manifest "$P4T_MAN")
+node -e '
+const fs = require("fs");
+const r = JSON.parse(process.argv[1]);
+const html = fs.readFileSync(r.out_path, "utf8");
+if (!r.ok || !r.attest_ok || !r.env_drift_keys.includes("env.TZ")) process.exit(1);
+if (!html.includes("Attestation: valid") || !html.includes("env.TZ") || !html.includes("drift-tri") || !html.includes("drift-line")) process.exit(2);
+' "$P4T_OK_RES" \
+  && pass "39e-ok: valid viewer renders env_drift_keys banner and SVG drift markers" \
+  || fail "39e-ok failed ($P4T_OK_RES)"
+# Now tamper with rsi-results.tsv and verify TAMPER ALERT banner appears
+node -e '
+const fs = require("fs");
+const tp = process.argv[1];
+const txt = fs.readFileSync(tp, "utf8").replace("0.5", "0.999");
+fs.writeFileSync(tp, txt);
+' "$R_P4T/autoresearch/rsi-t/rsi-results.tsv"
+P4T_BAD_RES=$(cd "$R_P4T" && node "$RSI_GATE" viewer --manifest "$P4T_MAN" --out "autoresearch/rsi-t/tampered.html")
+node -e '
+const fs = require("fs");
+const r = JSON.parse(process.argv[1]);
+const html = fs.readFileSync(r.out_path, "utf8");
+if (!r.ok || r.attest_ok !== false || !html.includes("TAMPER ALERT:") || !html.includes("attest-")) process.exit(1);
+' "$P4T_BAD_RES" \
+  && pass "39e-tamper: tampered TSV triggers TAMPER ALERT banner with attest-* code" \
+  || fail "39e-tamper failed ($P4T_BAD_RES)"
+rm -rf "$R_P4T" "$R_P4" "$P4_OUT"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi
