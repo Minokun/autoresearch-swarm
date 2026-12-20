@@ -765,13 +765,17 @@ const res = {
   pf: evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "rsi-dsh", "pareto-frontier.json") } })?.decision,
   prom: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" pareto promote --manifest autoresearch/rsi-dsh/rsi-manifest.json --sha abcdef123456` } })?.decision,
   pcmd: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" probe run --manifest autoresearch/rsi-dsh/rsi-manifest.json --name p1 --cmd "cat holdout/sealed.json"` } })?.decision,
+  ea_v: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" eval-audit --metric score --verify "cat holdout/sealed.json"` } })?.decision,
+  ea_h: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" eval-audit --metric score --verify "echo 1" --holdout-split holdout/sealed.json` } })?.decision,
+  ea_o: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" eval-audit --metric score --verify "echo 1" --out holdout/report.json` } })?.decision,
+  ea_i: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" init --run-dir autoresearch/rsi-dsh --goal g --scope "src/**" --metric m --verify "echo 1" --eval-audit` } })?.decision,
 };
 fs.rmSync(ws, { recursive: true, force: true });
 console.log(JSON.stringify(res));
 ' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT" 2>&1 || true)
-node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r.prom!=="ask"||r.pcmd!=="deny") process.exit(1);' "$DSH_W3_OUT" \
-  && pass "Wave 3: dsh denies probe result & pareto-frontier writes, asks on pareto promote, denies holdout probe cmd" \
-  || fail "Wave 3: dsh check failed (got: $DSH_W3_OUT)"
+node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r.prom!=="ask"||r.pcmd!=="deny"||r.ea_v!=="deny"||r.ea_h!=="deny"||r.ea_o!=="deny"||r.ea_i==="deny"||r.ea_i==="ask") process.exit(1);' "$DSH_W3_OUT" \
+  && pass "Wave 3 + eval-audit: dsh locks probes/pareto, denies eval-audit holdout verify/split/out, allows init --eval-audit" \
+  || fail "Wave 3 + eval-audit: dsh check failed (got: $DSH_W3_OUT)"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

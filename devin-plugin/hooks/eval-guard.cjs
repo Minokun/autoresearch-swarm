@@ -1892,7 +1892,7 @@ const DEVIN_CLI_BOOLEAN_FLAGS = {
     'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
-    'bootstrap-ci', 'summary', 'pretty', 'help',
+    'bootstrap-ci', 'eval-audit', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -2018,6 +2018,20 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
         } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
           const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
           if (subErr) return subErr;
+        } else if (
+          subcommand === 'eval-audit' &&
+          (flagName === 'verify' || flagName === 'confirm' || flagName === 'guard' || flagName === 'smoke-cmd') &&
+          val
+        ) {
+          const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
+          if (subErr) return subErr;
+        } else if (
+          subcommand === 'eval-audit' &&
+          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split') &&
+          val
+        ) {
+          const er = checkDevinBashRead(activeDir, cwd, val);
+          if (er) return er;
         } else if (flagName === 'holdout-cmd' && val) {
           if (
             subcommand === 'finalize' &&

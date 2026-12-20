@@ -599,6 +599,10 @@ assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse",
 assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s","tool_input":{"file_path":"%s/autoresearch/rsi-dw21/pareto-frontier.json","content":"{}"}}' "$DEVIN_W21" "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "Wave 3: devin blocks write to pareto-frontier.json"
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto promote --manifest autoresearch/rsi-dw21/rsi-manifest.json --sha abcdef123456")" "Wave 3: devin blocks pareto promote"
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" probe run --manifest autoresearch/rsi-dw21/rsi-manifest.json --name p1 --cmd \"cat holdout/sealed.json\"")" "Wave 3: devin blocks probe run --cmd reading holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"cat holdout/sealed.json\"")" "eval-audit: devin blocks --verify reading holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --holdout-split holdout/sealed.json")" "eval-audit: devin blocks --holdout-split holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --out holdout/report.json")" "eval-audit: devin blocks --out holdout"
+assert_not_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --run-dir autoresearch/rsi-dw21 --goal g --scope \"src/**\" --metric m --verify \"echo 1\" --eval-audit")" "eval-audit: devin allows init --eval-audit boolean flag"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

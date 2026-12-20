@@ -1724,7 +1724,11 @@ for cmd_case in \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-bash/rsi-manifest.json --ack-degraded-holdout --skip-holdout|allow" \
   "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/sealed.json|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" probe run --manifest autoresearch/rsi-bash/rsi-manifest.json --name p1 --cmd \"cat holdout/sealed.json\"|deny" \
-  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto promote --manifest autoresearch/rsi-bash/rsi-manifest.json --sha abcdef123456|ask"; do
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto promote --manifest autoresearch/rsi-bash/rsi-manifest.json --sha abcdef123456|ask" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"cat holdout/sealed.json\"|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --holdout-split holdout/sealed.json|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --out holdout/report.json|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --run-dir autoresearch/rsi-ea --goal g --scope \"src/**\" --metric m --verify \"echo 1\" --eval-audit|allow"; do
   IFS='|' read -r cmdstr cexpect <<< "$cmd_case"
   TOTAL=$((TOTAL + 1))
   C_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$BASH_WS" "$cmdstr" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)

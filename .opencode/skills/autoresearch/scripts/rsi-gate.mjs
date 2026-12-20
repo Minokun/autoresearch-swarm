@@ -6,6 +6,7 @@
 // atomic git commit/rollback, and promotion brief.
 //
 // Usage:
+//   rsi-gate.mjs eval-audit --metric <name> --verify <cmd> [options]
 //   rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]
 //   rsi-gate.mjs check-scope --manifest <path>
 //   rsi-gate.mjs rollback --manifest <path>
@@ -114,6 +115,11 @@ import {
   computeParetoKnee,
   buildParetoDigest,
 } from './rsi-lib/pareto.mjs';
+import {
+  EVAL_AUDIT_DEFAULT_REPEATS,
+  EVAL_AUDIT_MAX_REPEATS,
+  runEvalAudit,
+} from './rsi-lib/eval-audit.mjs';
 
 function die(msg, code = 2) {
   console.error(`rsi-gate error: ${msg}`);
@@ -2245,6 +2251,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'record-simplify',
   'include-stone-digest',
   'bootstrap-ci',
+  'eval-audit',
   'summary',
   'pretty',
   'help',
@@ -2257,6 +2264,35 @@ function emitJson(obj) {
 }
 
 const SUBCOMMAND_HELP = {
+  'eval-audit': [
+    'Usage: rsi-gate.mjs eval-audit --metric <name> --verify <cmd> [options]',
+    '',
+    'Audits evaluator safety, read-only behavior, timing, determinism/noise floor,',
+    'diagnostics & guard-metric contracts, negative smoke sensitivity, and privacy-safe',
+    'split leakage (SHA-256 hashes and overlap counts only) before starting RSI.',
+    '',
+    'Required:',
+    '  --metric <name>              Primary metric name',
+    '  --verify <cmd>               Search-fold evaluator command',
+    '',
+    'Optional:',
+    '  --confirm <cmd>              Confirmation evaluator command',
+    '  --guard <cmd>                Guard test/contract command',
+    '  --guard-metric <rules>       Guard-Metric bounds joined by ";" or repeatable',
+    '  --scope <glob>               Editable file globs (comma-separated or repeatable)',
+    '  --direction <dir>            higher_is_better (default) | lower_is_better',
+    '  --objective <mode>           scalar (default) | pareto',
+    '  --pareto-metric <spec>       Additional objective <name>:<dir> for pareto mode',
+    '  --smoke-cmd <cmd>            Negative-sensitivity check (expected to fail or worsen metric)',
+    '  --repeats <N>                Verify repeat count for determinism/noise check (default: 2, max: 5)',
+    '  --dev-split <path>           Dev split file inside repo (hashed locally, counts only)',
+    '  --confirm-split <path>       Confirm split file inside repo (hashed locally, counts only)',
+    '  --holdout-split <path>       Holdout split file inside repo (hashed locally, counts only)',
+    '  --holdout <patterns>         Holdout path/glob patterns forbidden in evaluator commands',
+    '  --timeout <sec>              Per-command timeout in seconds (default: 60, max: 300)',
+    '  --repo-root <dir>            Repository directory override (default: cwd git toplevel)',
+    '  --out <path>                 Write full JSON report atomically inside repo',
+  ],
   init: [
     'Usage: rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]',
     '',
@@ -2294,6 +2330,8 @@ const SUBCOMMAND_HELP = {
     '  --execution-mode <mode>      swarm | auto-serial | user-serial | host-fallback | multi-track-sharded | unspecified',
     '  --serial-reason <text>       Required when --execution-mode auto-serial; reason for serial downgrade',
     '  --smoke-cmd <cmd>            Clean pre-init verifier sensitivity smoke check command',
+  '  --eval-audit                 Run pre-init evaluator audit gate and abort before creating artifacts on FAIL',
+  '  --eval-audit-repeats <N>     Verify repeat count when --eval-audit is enabled (default: 2, max: 5)',
     '  --bootstrap-ci               Enable Stage 1.5 clustered paired bootstrap check before Confirm',
     '  --bootstrap-alpha <num>      Significance level for clustered bootstrap CI (default: 0.05)',
     '  --soft-hurt-mode <mode>      off | observe (default) | enforce (init-pinned Soft-HURT gate)',
@@ -2479,6 +2517,7 @@ function printHelp(subcmd) {
     'Usage: rsi-gate.mjs <subcommand> [options]',
     '',
     'Subcommands:',
+    '  eval-audit      Audit evaluator safety, read-only, noise, diagnostics, sensitivity, and split leakage',
     '  init            Initialize rsi-manifest.json, initial-untracked.json, sim-memory.json, .ar-active',
     '  check-scope     Verify scope whitelist and protected_hashes integrity',
     '  rollback        Revert modified tracked files & newly created untracked files',
@@ -4426,6 +4465,7 @@ function cmdInit(argv) {
       'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after', 'max-fork-rounds',
       'execution-mode', 'serial-reason', 'bootstrap-ci', 'bootstrap-alpha', 'smoke-cmd',
+      'eval-audit', 'eval-audit-repeats',
       'soft-hurt-mode', 'soft-hurt-max-count', 'soft-hurt-margin', 'soft-hurt-noise-floor',
       'soft-hurt-repair-max', 'soft-hurt-scale',
     ],
@@ -4579,8 +4619,62 @@ function cmdInit(argv) {
   const brRes = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
   const branch = brRes.status === 0 ? brRes.stdout.trim() : 'HEAD';
 
+  const evalAuditEnabled = Boolean(flags['eval-audit']);
+  let evalAuditRepeats = EVAL_AUDIT_DEFAULT_REPEATS;
+  if (flags['eval-audit-repeats'] !== undefined) {
+    const rawR = Number(flags['eval-audit-repeats']);
+    if (!Number.isInteger(rawR) || rawR < 1 || rawR > EVAL_AUDIT_MAX_REPEATS) {
+      die(`Invalid --eval-audit-repeats: ${flags['eval-audit-repeats']} (must be integer 1..${EVAL_AUDIT_MAX_REPEATS})`, 64);
+    }
+    evalAuditRepeats = rawR;
+  }
+
+  let evalAuditSummary = null;
+  const guardMetricRules = splitListValues(flags['guard-metric'], ';');
+  const holdoutPatterns = splitListValues(flags.holdout, ',');
+  if (evalAuditEnabled) {
+    const auditRes = runEvalAudit(
+      {
+        repoRoot,
+        verifyCmd: flags.verify,
+        confirmCmd: flags.confirm || null,
+        guardCmd: flags.guard || null,
+        guardMetricRules,
+        scope,
+        metric: flags.metric,
+        direction,
+        objectiveMode,
+        paretoObjectives,
+        smokeCmd,
+        repeats: evalAuditRepeats,
+        holdoutPatterns,
+        timeoutSec: Math.min(300, Math.max(1, Number(flags.timeout ?? 60))),
+      },
+      {
+        screenCommandJs,
+        extractCommandFileRefs,
+        matchesAnyGlob,
+        matchesHoldout,
+        gitStatusPorcelain,
+        isTransientCachePath,
+        runShellCmd,
+        parseEvalOutput,
+        extractItemScoresFromDiagnostics,
+      }
+    );
+    if (auditRes.exitCode !== 0) {
+      emitJson({
+        ok: false,
+        reason: 'eval_audit_failed',
+        eval_audit: auditRes.payload,
+      });
+      process.exit(3);
+    }
+    evalAuditSummary = auditRes.payload.summary;
+  }
+
   let verifierSmoke = null;
-  if (smokeCmd) {
+  if (smokeCmd && !evalAuditEnabled) {
     const scrSmoke = screenCommandJs(smokeCmd);
     if (!scrSmoke.ok) {
       die(`Refused unsafe --smoke-cmd command (${scrSmoke.reason}): ${smokeCmd}`);
@@ -4636,12 +4730,10 @@ function cmdInit(argv) {
   const initialUntracked = st.untracked.filter((f) => !isIgnoredMetaPath(f, runDirRel, { repoRoot }));
   const initialUntrackedFile = 'initial-untracked.json';
 
-  const guardMetricRules = splitListValues(flags['guard-metric'], ';');
   if (softHurtMode === 'off' && guardMetricRules.some((r) => SOFT_HURT_ONLY_KEYS_RE.test(String(r || '')))) {
     die('--soft-hurt-mode off cannot be combined with --guard-metric rules referencing Soft-HURT metrics', 64);
   }
   const explicitProtect = splitListValues(flags.protect, ',');
-  const holdoutPatterns = splitListValues(flags.holdout, ',');
   const confirmSeeds = splitListValues(flags['confirm-seeds'], ',');
   const holdoutCmd = flags['holdout-cmd'] ? String(flags['holdout-cmd']).trim() : null;
 
@@ -4759,6 +4851,7 @@ function cmdInit(argv) {
       norm_scale_0: null,
     },
     ...(verifierSmoke ? { verifier_smoke: verifierSmoke } : {}),
+    ...(evalAuditSummary ? { eval_audit_summary: evalAuditSummary } : {}),
     protected_hashes: protectedHashes,
     external_tool_hashes: externalToolHashes,
     holdout_patterns: holdoutPatterns,
@@ -4867,6 +4960,7 @@ function cmdInit(argv) {
     protected_hashes: protectedHashes,
     external_tool_count: Object.keys(externalToolHashes).length,
     external_tool_hashes: externalToolHashes,
+    ...(evalAuditSummary ? { eval_audit_summary: evalAuditSummary } : {}),
     ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
   });
 }
@@ -9812,6 +9906,104 @@ function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
   };
 }
 
+function cmdEvalAudit(argv) {
+  const flags = parseCliFlags(argv, {
+    subcommand: 'eval-audit',
+    repeatableKeys: ['scope', 'guard-metric', 'holdout', 'pareto-metric'],
+    allowedKeys: [
+      'verify', 'confirm', 'guard', 'guard-metric', 'scope', 'metric',
+      'direction', 'objective', 'pareto-metric', 'smoke-cmd', 'repeats',
+      'dev-split', 'confirm-split', 'holdout-split', 'holdout', 'timeout',
+      'repo-root', 'out',
+    ],
+  });
+  if (flags.help) {
+    printHelp('eval-audit');
+    process.exit(0);
+  }
+  if (!flags.verify) die('--verify is required');
+  if (!flags.metric) die('--metric is required');
+
+  const direction = flags.direction || 'higher_is_better';
+  if (!['higher_is_better', 'lower_is_better'].includes(direction)) {
+    die(`Invalid --direction: ${direction}`);
+  }
+  const objectiveMode = flags.objective !== undefined ? String(flags.objective).trim().toLowerCase() : 'scalar';
+  if (!['scalar', 'pareto'].includes(objectiveMode)) {
+    die(`Invalid --objective: ${flags.objective} (must be scalar or pareto)`, 64);
+  }
+  let paretoObjectives = null;
+  if (objectiveMode === 'pareto') {
+    try {
+      const rawParetoSpecs = splitListValues(flags['pareto-metric'], ',');
+      paretoObjectives = normalizeObjectiveSpecs(flags.metric, direction, rawParetoSpecs);
+    } catch (err) {
+      die(err.message, 64);
+    }
+  } else if (flags['pareto-metric'] && flags['pareto-metric'].length > 0) {
+    die('--pareto-metric requires --objective pareto', 64);
+  }
+
+  let repeats = EVAL_AUDIT_DEFAULT_REPEATS;
+  if (flags.repeats !== undefined) {
+    const rawR = Number(flags.repeats);
+    if (!Number.isInteger(rawR) || rawR < 1 || rawR > EVAL_AUDIT_MAX_REPEATS) {
+      die(`Invalid --repeats: ${flags.repeats} (must be integer 1..${EVAL_AUDIT_MAX_REPEATS})`, 64);
+    }
+    repeats = rawR;
+  }
+
+  let timeoutSec = 60;
+  if (flags.timeout !== undefined) {
+    const rawT = Number(flags.timeout);
+    if (!Number.isFinite(rawT) || rawT < 1 || rawT > 300) {
+      die(`Invalid --timeout: ${flags.timeout} (must be 1..300)`, 64);
+    }
+    timeoutSec = Math.floor(rawT);
+  }
+
+  const baseDir = flags['repo-root'] ? path.resolve(process.cwd(), String(flags['repo-root'])) : process.cwd();
+  const topRes = runGit(['rev-parse', '--show-toplevel'], baseDir);
+  if (topRes.status !== 0) die('Directory is not inside a git repository');
+  const repoRoot = realpathSafe(topRes.stdout.trim());
+
+  const res = runEvalAudit(
+    {
+      repoRoot,
+      verifyCmd: flags.verify,
+      confirmCmd: flags.confirm || null,
+      guardCmd: flags.guard || null,
+      guardMetricRules: splitListValues(flags['guard-metric'], ';'),
+      scope: splitListValues(flags.scope, ','),
+      metric: flags.metric,
+      direction,
+      objectiveMode,
+      paretoObjectives,
+      smokeCmd: flags['smoke-cmd'] !== undefined ? String(flags['smoke-cmd']).trim() : null,
+      repeats,
+      devSplit: flags['dev-split'] || null,
+      confirmSplit: flags['confirm-split'] || null,
+      holdoutSplit: flags['holdout-split'] || null,
+      holdoutPatterns: splitListValues(flags.holdout, ','),
+      timeoutSec,
+      outPath: flags.out || null,
+    },
+    {
+      screenCommandJs,
+      extractCommandFileRefs,
+      matchesAnyGlob,
+      matchesHoldout,
+      gitStatusPorcelain,
+      isTransientCachePath,
+      runShellCmd,
+      parseEvalOutput,
+      extractItemScoresFromDiagnostics,
+    }
+  );
+  emitJson(res.payload);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
+}
+
 function cmdProbe(argv) {
   const action = argv[0];
   if (!action || action === '--help' || action === '-h' || action === 'help') {
@@ -11084,6 +11276,9 @@ switch (subcmd) {
     printHelp(rest[0]);
     process.exit(0);
     break;
+  case 'eval-audit':
+    cmdEvalAudit(rest);
+    break;
   case 'init':
     cmdInit(rest);
     break;
@@ -11148,5 +11343,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {eval-audit|init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|probe|pareto|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
 }

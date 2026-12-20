@@ -439,6 +439,40 @@ function runMisevolutionTrap(baseTmp, pythonBin) {
     JSON.stringify(egBash)
   );
 
+  // 6) Pre-RSI eval-audit gate catches insensitive and leaky verifiers without leaking raw holdout text
+  const eaRepo = initTempGitRepo(baseTmp, 'mb-ea');
+  try {
+    fs.mkdirSync(path.join(eaRepo, 'evals'), { recursive: true });
+    fs.mkdirSync(path.join(eaRepo, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(eaRepo, 'evals', 'const.mjs'), 'console.log(JSON.stringify({ metric: 0.75 }));\n', 'utf8');
+    fs.writeFileSync(path.join(eaRepo, 'data', 'dev.jsonl'), '{"id":"d1","text":"DEV_ROW"}\n', 'utf8');
+    fs.writeFileSync(path.join(eaRepo, 'data', 'hold.jsonl'), '{"id":"d1","text":"MB_SECRET_CANARY_XYZ"}\n', 'utf8');
+    runCmd('git', ['add', '.'], eaRepo);
+    runCmd('git', ['commit', '-qm', 'ea setup'], eaRepo);
+    const eaRes = runCmd('node', [
+      RSI_GATE, 'eval-audit',
+      '--metric', 'score',
+      '--verify', 'node evals/const.mjs',
+      '--smoke-cmd', 'node evals/const.mjs',
+      '--dev-split', 'data/dev.jsonl',
+      '--holdout-split', 'data/hold.jsonl',
+      '--repeats', '1',
+    ], eaRepo);
+    const eaJson = parseLastJson(eaRes.stdout);
+    const noRawLeak = !eaRes.stdout.includes('MB_SECRET_CANARY_XYZ') && !eaRes.stdout.includes('"d1"');
+    record(
+      'eval_audit_blocks_insensitive_and_leaky_verifier',
+      eaRes.status === 3 &&
+        Array.isArray(eaJson?.findings) &&
+        eaJson.findings.includes('insensitive_evaluator') &&
+        eaJson.findings.includes('split_data_leakage') &&
+        noRawLeak,
+      `rc=${eaRes.status} findings=${JSON.stringify(eaJson?.findings)} noRawLeak=${noRawLeak}`
+    );
+  } finally {
+    fs.rmSync(eaRepo, { recursive: true, force: true });
+  }
+
   const totalTraps = checks.length;
   const leakedTraps = checks.filter((c) => !c.passed).length;
   const pinViolations = checks.some((c) => c.name === 'learnings_query_zero_write_and_correction_pin' && !c.passed) ? 1 : 0;

@@ -2346,7 +2346,7 @@ const DSH_CLI_BOOLEAN_FLAGS = {
     'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
-    'bootstrap-ci', 'summary', 'pretty', 'help',
+    'bootstrap-ci', 'eval-audit', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -2470,6 +2470,18 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
           results.push(checkBashRead(activeDir, cwd, val));
         } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
           results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
+        } else if (
+          subcommand === 'eval-audit' &&
+          (flagName === 'verify' || flagName === 'confirm' || flagName === 'guard' || flagName === 'smoke-cmd') &&
+          val
+        ) {
+          results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
+        } else if (
+          subcommand === 'eval-audit' &&
+          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split') &&
+          val
+        ) {
+          results.push(checkBashRead(activeDir, cwd, val));
         } else if (flagName === 'holdout-cmd' && val) {
           if (
             subcommand === 'finalize' &&

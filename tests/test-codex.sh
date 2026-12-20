@@ -641,10 +641,18 @@ CW3_P=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_
 CW3_PF=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"file_path\":\"$CODEX_W21/autoresearch/rsi-cw21/pareto-frontier.json\",\"content\":\"{}\"}}" "$CODEX_W21")
 CW3_PR=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" pareto promote --manifest autoresearch/rsi-cw21/rsi-manifest.json --sha abcdef123456\"}}" "$CODEX_W21")
 CW3_CMD=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" probe run --manifest autoresearch/rsi-cw21/rsi-manifest.json --name p1 --cmd \\\"cat holdout/sealed.json\\\"\"}}" "$CODEX_W21")
+CW3_EA_V=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" eval-audit --metric score --verify \\\"cat holdout/sealed.json\\\"\"}}" "$CODEX_W21")
+CW3_EA_H=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" eval-audit --metric score --verify \\\"echo 1\\\" --holdout-split holdout/sealed.json\"}}" "$CODEX_W21")
+CW3_EA_O=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" eval-audit --metric score --verify \\\"echo 1\\\" --out holdout/report.json\"}}" "$CODEX_W21")
+CW3_EA_INIT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" init --run-dir autoresearch/rsi-cw21 --goal g --scope \\\"src/**\\\" --metric m --verify \\\"echo 1\\\" --eval-audit\"}}" "$CODEX_W21")
 assert_contains '"deny"' "$CW3_P" "Wave 3: codex denies write to probes/p1.result.json"
 assert_contains '"deny"' "$CW3_PF" "Wave 3: codex denies write to pareto-frontier.json"
 assert_contains '"ask"' "$CW3_PR" "Wave 3: codex asks on pareto promote"
 assert_contains '"deny"' "$CW3_CMD" "Wave 3: codex denies probe run --cmd reading holdout"
+assert_contains '"deny"' "$CW3_EA_V" "eval-audit: codex denies --verify reading holdout"
+assert_contains '"deny"' "$CW3_EA_H" "eval-audit: codex denies --holdout-split holdout"
+assert_contains '"deny"' "$CW3_EA_O" "eval-audit: codex denies --out holdout"
+assert_not_contains '"deny"' "$CW3_EA_INIT" "eval-audit: codex allows init --eval-audit boolean flag"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

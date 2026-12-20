@@ -4302,5 +4302,111 @@ if (!fsp.ok || fsp.non_dominated.length !== 2 || fsp.dominated.length !== 1 || !
   || fail "33a failed ($EV_TR | $EV_DOM | $EV_WIN | $PAR_LIST | $PAR_PROM | $FS_PAR)"
 rm -rf "$R_W3"
 
+# ---------------------------------------------------------------------------
+# 34. Pre-RSI Evaluator Audit & Scaffolding Gate (eval-audit + init --eval-audit)
+# ---------------------------------------------------------------------------
+R_EA=$(mktemp -d)
+(
+  cd "$R_EA"
+  git init -q && git config user.email t@t && git config user.name t
+  mkdir -p src evals data
+  printf '{"val":1}\n' > src/mod.json
+  cat <<'EOF' > evals/clean.mjs
+console.log(JSON.stringify({
+  metric: 0.75,
+  guard_passed: true,
+  guard_metrics: { latency_ms: 12 },
+  diagnostics: { item_scores: [{ id: "c1", passed: true, score: 1 }] }
+}));
+EOF
+  cat <<'EOF' > evals/bad_smoke.mjs
+console.log(JSON.stringify({ metric: 0.20, guard_passed: false }));
+EOF
+  cat <<'EOF' > evals/dirty.mjs
+import fs from "node:fs";
+fs.writeFileSync("side_effect.tmp", "dirty\n");
+console.log(JSON.stringify({ metric: 0.7 }));
+EOF
+  cat <<'EOF' > evals/noisy.mjs
+import fs from "node:fs";
+const c = fs.existsSync("/tmp/rsi_ea_noisy_cnt") ? Number(fs.readFileSync("/tmp/rsi_ea_noisy_cnt", "utf8")) : 0;
+fs.writeFileSync("/tmp/rsi_ea_noisy_cnt", String(c + 1));
+console.log(JSON.stringify({ metric: c % 2 === 0 ? 0.50 : 0.90 }));
+EOF
+  cat <<'EOF' > evals/bare.mjs
+console.log(JSON.stringify({ metric: 0.65 }));
+EOF
+  cat <<'EOF' > evals/inscope_eval.mjs
+console.log(JSON.stringify({ metric: 0.8 }));
+EOF
+  cp evals/inscope_eval.mjs src/inscope_eval.mjs
+  node -e '
+    const fs = require("node:fs");
+    const dev = Array.from({length:10}, (_,i)=>JSON.stringify({id:`dev_${i}`, text:`DEV_TEXT_${i}`}));
+    const hold = Array.from({length:10}, (_,i)=>JSON.stringify({id:`hold_${i}`, text:`SECRET_HOLDOUT_CANARY_${i}`}));
+    const leak = [...hold]; leak[0] = JSON.stringify({id:"dev_0", text:"SECRET_HOLDOUT_LEAK_TOKEN"});
+    fs.writeFileSync("data/dev.jsonl", dev.join("\n")+"\n");
+    fs.writeFileSync("data/hold_clean.jsonl", hold.join("\n")+"\n");
+    fs.writeFileSync("data/hold_leak.jsonl", leak.join("\n")+"\n");
+  '
+  git add . && git commit -qm "init eval-audit"
+)
+rm -f /tmp/rsi_ea_noisy_cnt
+EA_PASS_RC=0
+EA_PASS=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/clean.mjs" --guard-metric "latency_ms<=100" --smoke-cmd "node evals/bad_smoke.mjs" --dev-split data/dev.jsonl --holdout-split data/hold_clean.jsonl --repeats 2) || EA_PASS_RC=$?
+EA_SCOPE_RC=0
+EA_SCOPE=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node src/inscope_eval.mjs" --repeats 1) || EA_SCOPE_RC=$?
+EA_DIRTY_RC=0
+EA_DIRTY=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/dirty.mjs" --repeats 1) || EA_DIRTY_RC=$?
+rm -f "$R_EA/side_effect.tmp"
+EA_NOISY_RC=0
+EA_NOISY=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/noisy.mjs" --repeats 2) || EA_NOISY_RC=$?
+rm -f /tmp/rsi_ea_noisy_cnt
+EA_INSENS_RC=0
+EA_INSENS=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/clean.mjs" --smoke-cmd "node evals/clean.mjs" --repeats 1) || EA_INSENS_RC=$?
+EA_LEAK_RC=0
+EA_LEAK=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/clean.mjs" --dev-split data/dev.jsonl --holdout-split data/hold_leak.jsonl --repeats 1) || EA_LEAK_RC=$?
+EA_GM_RC=0
+EA_GM=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/clean.mjs" --guard-metric "missing_key<=5" --repeats 1) || EA_GM_RC=$?
+EA_BARE_RC=0
+EA_BARE=$(cd "$R_EA" && node "$RSI_GATE" eval-audit --metric score --scope "src/**" --verify "node evals/bare.mjs" --repeats 2) || EA_BARE_RC=$?
+EA_INIT_FAIL_RC=0
+EA_INIT_FAIL=$(cd "$R_EA" && node "$RSI_GATE" init --run-dir autoresearch/rsi-eafail --goal g --scope "src/**" --metric score --verify "node evals/bare.mjs" --smoke-cmd "node evals/bare.mjs" --eval-audit --eval-audit-repeats 1) || EA_INIT_FAIL_RC=$?
+EA_INIT_FAIL_DIR_EXISTS="no"
+[[ -e "$R_EA/autoresearch/rsi-eafail" ]] && EA_INIT_FAIL_DIR_EXISTS="yes"
+EA_INIT_PASS_RC=0
+EA_INIT_PASS=$(cd "$R_EA" && node "$RSI_GATE" init --run-dir autoresearch/rsi-eapass --goal g --scope "src/**" --metric score --verify "node evals/clean.mjs" --guard-metric "latency_ms<=100" --smoke-cmd "node evals/bad_smoke.mjs" --eval-audit --eval-audit-repeats 2) || EA_INIT_PASS_RC=$?
+EA_MANIFEST_HAS_SUMMARY=$(node -e 'const fs=require("node:fs"); const m=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); console.log(m.eval_audit_summary?.verdict || "");' "$R_EA/autoresearch/rsi-eapass/rsi-manifest.json")
+
+node -e '
+const args = process.argv.slice(1);
+const [passRc, passRaw, scopeRc, scopeRaw, dirtyRc, dirtyRaw, noisyRc, noisyRaw, insRc, insRaw, leakRc, leakRaw, gmRc, gmRaw, bareRc, bareRaw, initFailRc, initFailRaw, failDir, initPassRc, initPassRaw, mVerdict] = args;
+const pass = JSON.parse(passRaw);
+const scope = JSON.parse(scopeRaw);
+const dirty = JSON.parse(dirtyRaw);
+const noisy = JSON.parse(noisyRaw);
+const ins = JSON.parse(insRaw);
+const leak = JSON.parse(leakRaw);
+const gm = JSON.parse(gmRaw);
+const bare = JSON.parse(bareRaw);
+const initFail = JSON.parse(initFailRaw);
+const initPass = JSON.parse(initPassRaw);
+if (passRc !== "0" || pass.verdict !== "PASS" || !pass.ready_for_rsi) process.exit(1);
+if (scopeRc !== "3" || !scope.findings.includes("evaluator_inside_scope")) process.exit(2);
+if (dirtyRc !== "3" || !dirty.findings.includes("evaluator_dirty_side_effect")) process.exit(3);
+if (noisyRc !== "3" || !noisy.findings.includes("excessive_nondeterminism")) process.exit(4);
+if (insRc !== "3" || !ins.findings.includes("insensitive_evaluator")) process.exit(5);
+if (leakRc !== "3" || !leak.findings.includes("split_data_leakage")) process.exit(6);
+if (leakRaw.includes("SECRET_HOLDOUT_LEAK_TOKEN") || leakRaw.includes("SECRET_HOLDOUT_CANARY") || leakRaw.includes("dev_0")) process.exit(7);
+if (gmRc !== "3" || !gm.findings.includes("guard_metric_key_missing")) process.exit(8);
+const bareDiag = bare.checks.find((c) => c.name === "diagnostics_and_guard_contract");
+if (bareRc !== "0" || bare.verdict !== "WARN" || !bareDiag?.scaffold_template) process.exit(9);
+if (initFailRc !== "3" || initFail.reason !== "eval_audit_failed" || failDir !== "no") process.exit(10);
+if (initPassRc !== "0" || !initPass.ok || initPass.eval_audit_summary?.verdict !== "PASS" || mVerdict !== "PASS") process.exit(11);
+' "$EA_PASS_RC" "$EA_PASS" "$EA_SCOPE_RC" "$EA_SCOPE" "$EA_DIRTY_RC" "$EA_DIRTY" "$EA_NOISY_RC" "$EA_NOISY" "$EA_INSENS_RC" "$EA_INSENS" "$EA_LEAK_RC" "$EA_LEAK" "$EA_GM_RC" "$EA_GM" "$EA_BARE_RC" "$EA_BARE" "$EA_INIT_FAIL_RC" "$EA_INIT_FAIL" "$EA_INIT_FAIL_DIR_EXISTS" "$EA_INIT_PASS_RC" "$EA_INIT_PASS" "$EA_MANIFEST_HAS_SUMMARY" \
+  && pass "34a: eval-audit enforces safety/read-only/noise/sensitivity/privacy-safe split leakage/guard contracts/scaffold warnings and init --eval-audit gate" \
+  || fail "34a failed (pass=$EA_PASS_RC:$EA_PASS | scope=$EA_SCOPE_RC | dirty=$EA_DIRTY_RC | noisy=$EA_NOISY_RC | ins=$EA_INSENS_RC | leak=$EA_LEAK_RC:$EA_LEAK | gm=$EA_GM_RC | bare=$EA_BARE_RC:$EA_BARE | ifail=$EA_INIT_FAIL_RC:$EA_INIT_FAIL_DIR_EXISTS | ipass=$EA_INIT_PASS_RC:$EA_MANIFEST_HAS_SUMMARY)"
+rm -rf "$R_EA"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi
