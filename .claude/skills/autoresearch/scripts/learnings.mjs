@@ -7,6 +7,7 @@
 //   node scripts/learnings.mjs append <learnings.md> --type <VALIDATED|DEAD_END|DECISION|CORRECTION> --source <run-dir> --summary <text> [--scope <glob>] [--resolve-origin]
 //   node scripts/learnings.mjs supersede <learnings.md> --id <L-xxx> --by <L-yyy> [--resolve-origin]
 //   node scripts/learnings.mjs consolidate <learnings.md> [--apply] [--resolve-origin]
+//   node scripts/learnings.mjs feedback <learnings.md> (--id <key> --outcome <helped_keep|misled_discard|neutral|shown> --event-id <id> | --events-json <path>) [--source <run-dir>] [--resolve-origin]
 //   node scripts/learnings.mjs playbook <playbook.md> --category <PROBE|BASELINE|SEARCH|TRAP> --source <run-dir> --summary <text> [--scope <glob>] [--pin] [--prune] [--max-lines 80] [--resolve-origin]
 
 import { spawnSync } from 'node:child_process';
@@ -21,6 +22,16 @@ const PLAYBOOK_CATEGORIES = new Set(['PROBE', 'BASELINE', 'SEARCH', 'TRAP']);
 const BOOLEAN_FLAGS = new Set(['resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help']);
 const STALE_LOCK_MS = 30_000;
 const LOCK_TIMEOUT_MS = 45_000;
+const VALID_OUTCOMES = new Set(['helped_keep', 'misled_discard', 'neutral', 'shown']);
+const UTILITY_KEY_RE = /^(?:L-\d+|lg:[0-9a-f]{12})$/;
+const EVENT_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+const DEFAULT_PROTECTED_EVAL_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+const REPAIR_PATCH_REL_RE = /(?:^|\/)repairs\/.*\.patch$/i;
+const EVENTS_JSON_MAX_BYTES = 1024 * 1024;
+const FEEDBACK_BATCH_MAX = 200;
+const SIDECAR_ENTRIES_MAX = 5000;
+const PROCESSED_EVENTS_MAX = 2000;
+const UTILITY_LAMBDA = 0.4;
 const DEFAULT_MAX_TOKENS = 800;
 const DEFAULT_PLAYBOOK_MAX_LINES = 80;
 
@@ -491,6 +502,221 @@ function computeBm25Scores(entries, queryText) {
   return scores;
 }
 
+function sidecarPathFor(mdPath) {
+  return path.join(path.dirname(mdPath), 'LEARNINGS.utility.json');
+}
+
+function isPlaybookTarget(filePath) {
+  return path.basename(String(filePath || '')).toLowerCase() === 'playbook.md';
+}
+
+function entryUtilityKey(entry) {
+  if (entry.id && /^L-\d+$/.test(entry.id)) return entry.id;
+  const h = crypto
+    .createHash('sha256')
+    .update(`${entry.type}|${normalizeScope(entry.scope)}|${normalizeSummary(entry.summary)}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `lg:${h}`;
+}
+
+function computeUtilityQ(stat) {
+  const hk = Number(stat?.helped_keep || 0);
+  const md = Number(stat?.misled_discard || 0);
+  return Number(((hk + 1) / (hk + md + 2)).toFixed(6));
+}
+
+function emptySidecar() {
+  return { version: '1.0.0', entries: {}, processed_events: [] };
+}
+
+function readSidecarReadOnly(mdPath) {
+  const sp = sidecarPathFor(mdPath);
+  if (!fs.existsSync(sp)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(sp, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!raw.entries || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return null;
+    return {
+      version: raw.version || '1.0.0',
+      entries: raw.entries,
+      processed_events: Array.isArray(raw.processed_events) ? raw.processed_events : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeSidecarAtomic(sidecarPath, doc) {
+  fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+  const tmpPath = `${sidecarPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, sidecarPath);
+}
+
+function detectRepoRootForGuard(startDir) {
+  const r = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: startDir, encoding: 'utf8' });
+  if (r.status === 0 && r.stdout && r.stdout.trim()) return realpathSafe(r.stdout.trim());
+  return realpathSafe(startDir);
+}
+
+function detectOriginRepoForGuard(repoRoot) {
+  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoRoot, encoding: 'utf8' });
+  if (r.status !== 0 || !r.stdout || !r.stdout.trim()) return null;
+  const raw = r.stdout.trim();
+  const absCommon = path.isAbsolute(raw) ? realpathSafe(raw) : realpathSafe(path.resolve(repoRoot, raw));
+  if (path.basename(absCommon) === '.git') return realpathSafe(path.dirname(absCommon));
+  return null;
+}
+
+function checkRunDirActiveFailClosed(runDirAbs) {
+  const activeMarker = path.join(runDirAbs, '.ar-active');
+  if (!fs.existsSync(activeMarker)) return { active: false, error: null };
+  const manifestPath = path.join(runDirAbs, 'rsi-manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return { active: true, error: null, reason: `active marker present without manifest: ${runDirAbs}` };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return { active: false, error: `corrupt or unreadable rsi-manifest.json: ${manifestPath}` };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { active: false, error: `invalid rsi-manifest.json: ${manifestPath}` };
+  }
+  if (manifest.status !== 'closed' && !manifest.closed_at) {
+    return { active: true, error: null, reason: `active RSI run: ${runDirAbs}` };
+  }
+  return { active: false, error: null };
+}
+
+function hasActiveRsiRun(candidateRoots) {
+  const seen = new Set();
+  for (const rawRoot of candidateRoots) {
+    if (!rawRoot) continue;
+    const root = realpathSafe(rawRoot);
+    if (seen.has(root)) continue;
+    seen.add(root);
+
+    const arDir = path.join(root, 'autoresearch');
+    if (fs.existsSync(arDir)) {
+      let entries;
+      try {
+        entries = fs.readdirSync(arDir, { withFileTypes: true });
+      } catch {
+        return { blocked: true, code: 'active_rsi_run_check_failed', error: `cannot read ${arDir}` };
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const sub = path.join(arDir, ent.name);
+        const res = checkRunDirActiveFailClosed(sub);
+        if (res.error) return { blocked: true, code: 'active_rsi_run_check_failed', error: res.error };
+        if (res.active) return { blocked: true, code: 'active_rsi_run_blocked', error: res.reason };
+      }
+
+      const wtReg = path.join(arDir, '.worktree-runs.json');
+      if (fs.existsSync(wtReg)) {
+        let reg;
+        try {
+          reg = JSON.parse(fs.readFileSync(wtReg, 'utf8'));
+        } catch {
+          return { blocked: true, code: 'active_rsi_run_check_failed', error: `corrupt .worktree-runs.json: ${wtReg}` };
+        }
+        const list = Array.isArray(reg) ? reg : (Array.isArray(reg?.runs) ? reg.runs : null);
+        if (!list) {
+          return { blocked: true, code: 'active_rsi_run_check_failed', error: `non-array .worktree-runs.json: ${wtReg}` };
+        }
+        for (const item of list) {
+          const rda = typeof item === 'string' ? item : item?.run_dir_abs;
+          if (!rda || !fs.existsSync(rda)) continue;
+          const res = checkRunDirActiveFailClosed(rda);
+          if (res.error) return { blocked: true, code: 'active_rsi_run_check_failed', error: res.error };
+          if (res.active) return { blocked: true, code: 'active_rsi_run_blocked', error: res.reason };
+        }
+      }
+    }
+  }
+  return { blocked: false, code: null, error: null };
+}
+
+function isProtectedEventsPath(rel) {
+  if (REPAIR_PATCH_REL_RE.test(rel)) return true;
+  if (DEFAULT_PROTECTED_EVAL_RE.test(rel)) return true;
+  const extraRaw = String(process.env.AR_PROTECTED_PATTERNS || '').trim();
+  if (extraRaw) {
+    for (const pat of extraRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
+      if (singleGlobMatches(pat, rel) || rel.includes(pat)) return true;
+    }
+  }
+  return false;
+}
+
+function loadEventsJsonSafe(repoRoot, rawPath) {
+  const deny = (msg) => {
+    console.log(JSON.stringify({ ok: false, reason: 'events_json_path_denied', error: msg }));
+    process.exit(3);
+  };
+  const repoReal = realpathSafe(repoRoot);
+  const abs = realpathSafe(path.resolve(repoReal, String(rawPath || '').trim()));
+  const rel = path.relative(repoReal, abs).replace(/\\/g, '/');
+  if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+    deny('events-json escapes repository root');
+  }
+  let stat;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    deny('events-json does not exist or cannot be stated');
+  }
+  if (!stat.isFile()) deny('events-json is not a regular file');
+  if (stat.size > EVENTS_JSON_MAX_BYTES) deny(`events-json exceeds ${EVENTS_JSON_MAX_BYTES} bytes`);
+  if (isProtectedEventsPath(rel)) deny('events-json matches protected/holdout/repair pattern');
+
+  // Also check any active/existing manifest holdout_patterns if present.
+  const arDir = path.join(repoReal, 'autoresearch');
+  if (fs.existsSync(arDir)) {
+    try {
+      for (const ent of fs.readdirSync(arDir, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const mp = path.join(arDir, ent.name, 'rsi-manifest.json');
+        if (!fs.existsSync(mp)) continue;
+        try {
+          const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
+          const pats = Array.isArray(m?.holdout_patterns) ? m.holdout_patterns : [];
+          if (pats.some((p) => singleGlobMatches(p, rel))) {
+            deny(`events-json matches holdout_patterns in ${ent.name}`);
+          }
+        } catch {
+          // manifest corruption handled separately by hasActiveRsiRun
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    return JSON.parse(fs.readFileSync(abs, 'utf8'));
+  } catch {
+    deny('events-json is not valid JSON');
+  }
+}
+
+function isPruneCandidateStat(stat) {
+  if (!stat || typeof stat !== 'object') return false;
+  const hk = Number(stat.helped_keep || 0);
+  const md = Number(stat.misled_discard || 0);
+  const shown = Number(stat.logged_shown || 0);
+  const q = computeUtilityQ(stat);
+  return (hk + md >= 3 && q < 0.30) || (shown >= 8 && hk === 0 && md >= 2);
+}
+
 function queryLearnings(filePath, flags) {
   const hasLimit = flags.limit !== undefined;
   const limit = hasLimit ? Number(flags.limit) : Infinity;
@@ -560,7 +786,8 @@ function queryLearnings(filePath, flags) {
     }
   }
 
-  // Fill remaining budget via pure-JS BM25 + scope match bonus + recency tie-break.
+  // Fill remaining budget via pure-JS BM25 + scope match bonus + MemRL utility Q re-rank + recency tie-break.
+  const sidecarRo = readSidecarReadOnly(filePath);
   const remainingPool = activeEntries.filter((e) => !selectedOrders.has(e.order));
   const bm25Scores = computeBm25Scores(remainingPool, q);
   const SCOPE_BONUS = { 3: 1.5, 2: 0.75, 1: 0.2, 0: 0 };
@@ -570,12 +797,16 @@ function queryLearnings(filePath, flags) {
       const tier = hasScope ? scopeMatchTier(entry.scope, activeScope) : 0;
       const bm25 = bm25Scores.get(entry.order) || 0;
       const bonus = hasScope ? (SCOPE_BONUS[tier] || 0) : 0;
-      const score = Number((bm25 + bonus).toFixed(6));
-      return { entry, tier, score };
+      const uKey = entryUtilityKey(entry);
+      const stat = sidecarRo?.entries?.[uKey] || null;
+      const utilityQ = stat ? computeUtilityQ(stat) : 0.5;
+      const baseScore = bm25 + bonus;
+      const score = Number((baseScore * (1 + UTILITY_LAMBDA * (utilityQ - 0.5))).toFixed(6));
+      return { entry, tier, score, utility_q: utilityQ };
     })
     .sort((a, b) => (b.score - a.score) || compareRecencyDesc(a.entry, b.entry));
 
-  for (const { entry, tier, score } of rankedRemaining) {
+  for (const { entry, tier, score, utility_q } of rankedRemaining) {
     if (selected.length >= limit) break;
     const tok = estimateTokens(entry.line);
     if (totalTokensEst + tok > maxTokens) {
@@ -588,6 +819,7 @@ function queryLearnings(filePath, flags) {
       scope_tier: tier,
       tokens_est: tok,
       score,
+      utility_q,
     });
     totalTokensEst += tok;
   }
@@ -810,6 +1042,28 @@ async function consolidateLearnings(filePath, flags) {
       return;
     }
     const plan = planConsolidation(fs.readFileSync(targetPath, 'utf8'));
+    const sidecarRo = readSidecarReadOnly(targetPath);
+    const pruneCandidates = [];
+    const reviewOnlyCorrections = [];
+    if (sidecarRo) {
+      for (const e of plan.keptEntries) {
+        const k = entryUtilityKey(e);
+        const st = sidecarRo.entries[k];
+        if (!st || !isPruneCandidateStat(st)) continue;
+        const item = {
+          key: k,
+          id: e.id || null,
+          type: e.type,
+          utility_q: computeUtilityQ(st),
+          logged_shown: Number(st.logged_shown || 0),
+          helped_keep: Number(st.helped_keep || 0),
+          misled_discard: Number(st.misled_discard || 0),
+          line: e.line,
+        };
+        if (e.type === 'CORRECTION') reviewOnlyCorrections.push(item);
+        else pruneCandidates.push(item);
+      }
+    }
     emitJson({
       status: 'dry_run',
       applied: false,
@@ -822,64 +1076,272 @@ async function consolidateLearnings(filePath, flags) {
       next_id: plan.preservedNextId,
       folded_entries: plan.foldedDuplicates.map((e) => e.line),
       archived_entries: plan.supersededEntries.map((e) => e.line),
+      prune_candidates: pruneCandidates,
+      review_only_corrections: reviewOnlyCorrections,
     }, flags);
     return;
   }
 
-  await withLock(targetPath, () => {
-    if (!fs.existsSync(targetPath)) {
+  const sidecarPath = sidecarPathFor(targetPath);
+  const resolvedMdDir = path.dirname(realpathSafe(targetPath));
+  const resolvedRepoRoot = detectRepoRootForGuard(resolvedMdDir);
+  const originRepoRoot = detectOriginRepoForGuard(resolvedRepoRoot);
+  const invokingWorktreeRoot = detectRepoRootForGuard(process.cwd());
+
+  const lockRes = await withLock(targetPath, async () => {
+    return await withLock(sidecarPath, () => {
+      const guard = hasActiveRsiRun([resolvedRepoRoot, originRepoRoot, invokingWorktreeRoot]);
+      if (guard.blocked) {
+        return { exitCode: 3, payload: { ok: false, reason: guard.code, error: guard.error } };
+      }
+      if (!fs.existsSync(targetPath)) {
+        emitJson({
+          status: 'consolidated',
+          applied: true,
+          file: targetPath,
+          archive_file: archivePath,
+          total: 0,
+          kept: 0,
+          duplicates_folded: 0,
+          superseded_archived: 0,
+          next_id: 1,
+          folded_entries: [],
+          archived_entries: [],
+        }, flags);
+        return null;
+      }
+
+      const content = fs.readFileSync(targetPath, 'utf8');
+      const plan = planConsolidation(content);
+
+      if (plan.supersededEntries.length > 0) {
+        let archiveContent = '';
+        if (fs.existsSync(archivePath)) {
+          archiveContent = fs.readFileSync(archivePath, 'utf8');
+        } else {
+          archiveContent = '# Autoresearch Learnings Archive\n\nArchived superseded entries.\n\n';
+        }
+        if (!archiveContent.endsWith('\n')) archiveContent += '\n';
+        archiveContent += plan.supersededEntries.map((e) => e.line).join('\n') + '\n';
+        writeAtomic(archivePath, archiveContent);
+      }
+
+      const rawLines = content.split(/\r?\n/);
+      const filteredLines = rawLines.filter((_, idx) => !plan.removeOrders.has(idx));
+      let newContent = filteredLines.join('\n');
+      newContent = upsertNextIdHeader(newContent, plan.preservedNextId);
+      if (!newContent.endsWith('\n')) newContent += '\n';
+      writeAtomic(targetPath, newContent);
+
+      // Fold utility sidecar duplicate stats into survivor keys and delete folded source keys.
+      if (fs.existsSync(sidecarPath)) {
+        const sidecar = readSidecarReadOnly(targetPath);
+        if (sidecar) {
+          const survivorByNorm = new Map();
+          for (const e of plan.keptEntries) {
+            const normKey = `${e.type}\0${normalizeScope(e.scope)}\0${normalizeSummary(e.summary)}`;
+            survivorByNorm.set(normKey, entryUtilityKey(e));
+          }
+          for (const dup of plan.foldedDuplicates) {
+            const dupKey = entryUtilityKey(dup);
+            const normKey = `${dup.type}\0${normalizeScope(dup.scope)}\0${normalizeSummary(dup.summary)}`;
+            const survKey = survivorByNorm.get(normKey);
+            if (!survKey || survKey === dupKey || !sidecar.entries[dupKey]) continue;
+            const src = sidecar.entries[dupKey];
+            const dst = sidecar.entries[survKey] || {
+              logged_shown: 0,
+              helped_keep: 0,
+              misled_discard: 0,
+              neutral: 0,
+              last_outcome_at: null,
+              utility_q: 0.5,
+            };
+            dst.logged_shown = Number(dst.logged_shown || 0) + Number(src.logged_shown || 0);
+            dst.helped_keep = Number(dst.helped_keep || 0) + Number(src.helped_keep || 0);
+            dst.misled_discard = Number(dst.misled_discard || 0) + Number(src.misled_discard || 0);
+            dst.neutral = Number(dst.neutral || 0) + Number(src.neutral || 0);
+            const aTs = String(dst.last_outcome_at || '');
+            const bTs = String(src.last_outcome_at || '');
+            dst.last_outcome_at = (aTs >= bTs ? aTs : bTs) || null;
+            dst.utility_q = computeUtilityQ(dst);
+            sidecar.entries[survKey] = dst;
+            delete sidecar.entries[dupKey];
+          }
+          // Dedupe processed_events preserving latest order
+          const seenEv = new Set();
+          const deduped = [];
+          for (let i = sidecar.processed_events.length - 1; i >= 0; i--) {
+            const ev = sidecar.processed_events[i];
+            if (seenEv.has(ev)) continue;
+            seenEv.add(ev);
+            deduped.push(ev);
+          }
+          deduped.reverse();
+          sidecar.processed_events = deduped.slice(-PROCESSED_EVENTS_MAX);
+          writeSidecarAtomic(sidecarPath, sidecar);
+        }
+      }
+
       emitJson({
         status: 'consolidated',
         applied: true,
         file: targetPath,
         archive_file: archivePath,
-        total: 0,
-        kept: 0,
-        duplicates_folded: 0,
-        superseded_archived: 0,
-        next_id: 1,
-        folded_entries: [],
-        archived_entries: [],
+        total: plan.allEntries.length,
+        kept: plan.keptEntries.length,
+        duplicates_folded: plan.foldedDuplicates.length,
+        superseded_archived: plan.supersededEntries.length,
+        next_id: plan.preservedNextId,
+        folded_entries: plan.foldedDuplicates.map((e) => e.line),
+        archived_entries: plan.supersededEntries.map((e) => e.line),
       }, flags);
-      return;
-    }
-
-    const content = fs.readFileSync(targetPath, 'utf8');
-    const plan = planConsolidation(content);
-
-    if (plan.supersededEntries.length > 0) {
-      let archiveContent = '';
-      if (fs.existsSync(archivePath)) {
-        archiveContent = fs.readFileSync(archivePath, 'utf8');
-      } else {
-        archiveContent = '# Autoresearch Learnings Archive\n\nArchived superseded entries.\n\n';
-      }
-      if (!archiveContent.endsWith('\n')) archiveContent += '\n';
-      archiveContent += plan.supersededEntries.map((e) => e.line).join('\n') + '\n';
-      writeAtomic(archivePath, archiveContent);
-    }
-
-    const rawLines = content.split(/\r?\n/);
-    const filteredLines = rawLines.filter((_, idx) => !plan.removeOrders.has(idx));
-    let newContent = filteredLines.join('\n');
-    newContent = upsertNextIdHeader(newContent, plan.preservedNextId);
-    if (!newContent.endsWith('\n')) newContent += '\n';
-    writeAtomic(targetPath, newContent);
-
-    emitJson({
-      status: 'consolidated',
-      applied: true,
-      file: targetPath,
-      archive_file: archivePath,
-      total: plan.allEntries.length,
-      kept: plan.keptEntries.length,
-      duplicates_folded: plan.foldedDuplicates.length,
-      superseded_archived: plan.supersededEntries.length,
-      next_id: plan.preservedNextId,
-      folded_entries: plan.foldedDuplicates.map((e) => e.line),
-      archived_entries: plan.supersededEntries.map((e) => e.line),
-    }, flags);
+      return null;
+    });
   });
+  if (lockRes && lockRes.exitCode) {
+    console.log(JSON.stringify(lockRes.payload));
+    process.exit(lockRes.exitCode);
+  }
+}
+
+async function feedbackLearnings(filePath, flags) {
+  if (isPlaybookTarget(filePath)) {
+    console.log(JSON.stringify({ ok: false, reason: 'unsupported_utility_target', error: 'Utility Q-value feedback supports LEARNINGS.md only; playbook.md uses FIFO --prune.' }));
+    process.exit(2);
+  }
+  if (flags.id !== undefined && String(flags.id).trim().startsWith('pb:')) {
+    console.log(JSON.stringify({ ok: false, reason: 'unsupported_utility_target', error: 'pb: keys are unsupported; utility tracking applies to LEARNINGS.md only.' }));
+    process.exit(2);
+  }
+
+  const hasEventsJson = flags['events-json'] !== undefined;
+  const hasInline = flags.id !== undefined || flags.outcome !== undefined || flags['event-id'] !== undefined;
+  if (hasEventsJson && hasInline) {
+    throw new Error('--events-json is mutually exclusive with --id/--outcome/--event-id');
+  }
+  if (!hasEventsJson && (!flags.id || !flags.outcome || !flags['event-id'])) {
+    throw new Error('Provide either (--id <key> --outcome <val> --event-id <id>) or --events-json <path>');
+  }
+
+  const targetPath = flags['resolve-origin'] ? resolveOriginLearningsPath(filePath) : path.resolve(filePath);
+  const sidecarPath = sidecarPathFor(targetPath);
+  const resolvedMdDir = path.dirname(realpathSafe(targetPath));
+  const resolvedRepoRoot = detectRepoRootForGuard(resolvedMdDir);
+  const originRepoRoot = detectOriginRepoForGuard(resolvedRepoRoot);
+  const invokingWorktreeRoot = detectRepoRootForGuard(process.cwd());
+
+  let events = [];
+  if (hasEventsJson) {
+    const raw = loadEventsJsonSafe(invokingWorktreeRoot, flags['events-json']);
+    events = Array.isArray(raw) ? raw : (Array.isArray(raw?.events) ? raw.events : null);
+    if (!events || events.length === 0) {
+      throw new Error('--events-json must contain a non-empty array of feedback events');
+    }
+  } else {
+    events = [{
+      id: String(flags.id).trim(),
+      outcome: String(flags.outcome).trim(),
+      event_id: String(flags['event-id']).trim(),
+      ...(flags.source ? { source: String(flags.source).trim() } : {}),
+    }];
+  }
+  if (events.length > FEEDBACK_BATCH_MAX) {
+    throw new Error(`Feedback batch exceeds max ${FEEDBACK_BATCH_MAX} events`);
+  }
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') throw new Error('Each feedback event must be an object');
+    const key = String(ev.id || ev.key || '').trim();
+    if (key.startsWith('pb:')) {
+      console.log(JSON.stringify({ ok: false, reason: 'unsupported_utility_target', error: 'pb: keys are unsupported; utility tracking applies to LEARNINGS.md only.' }));
+      process.exit(2);
+    }
+    if (!UTILITY_KEY_RE.test(key)) throw new Error(`Invalid utility key: ${key}`);
+    const outcome = String(ev.outcome || '').trim();
+    if (!VALID_OUTCOMES.has(outcome)) throw new Error(`Invalid outcome: ${outcome}`);
+    const eventId = String(ev.event_id || '').trim();
+    if (!EVENT_ID_RE.test(eventId)) throw new Error(`Invalid event_id: ${eventId}`);
+  }
+
+  const lockRes = await withLock(targetPath, async () => {
+    return await withLock(sidecarPath, () => {
+      const guard = hasActiveRsiRun([resolvedRepoRoot, originRepoRoot, invokingWorktreeRoot]);
+      if (guard.blocked) {
+        return { exitCode: 3, payload: { ok: false, reason: guard.code, error: guard.error } };
+      }
+      if (!fs.existsSync(targetPath)) {
+        return { exitCode: 3, payload: { ok: false, reason: 'target_md_not_found', error: `Missing target file: ${targetPath}` } };
+      }
+      const allEntries = parseEntries(fs.readFileSync(targetPath, 'utf8'));
+      const activeKeys = new Set(allEntries.filter((e) => !e.superseded_by).map((e) => entryUtilityKey(e)));
+      const sidecar = readSidecarReadOnly(targetPath) || emptySidecar();
+      const processedSet = new Set(sidecar.processed_events);
+      const nowIso = new Date().toISOString();
+
+      let applied = 0;
+      let deduped = 0;
+      for (const ev of events) {
+        const key = String(ev.id || ev.key || '').trim();
+        if (!activeKeys.has(key)) {
+          return { exitCode: 3, payload: { ok: false, reason: 'unknown_or_superseded_key', error: `Key not active in LEARNINGS.md: ${key}` } };
+        }
+        const outcome = String(ev.outcome || '').trim();
+        const eventId = String(ev.event_id || '').trim();
+        const dedupeHash = crypto.createHash('sha256').update(`${key}\0${eventId}`).digest('hex').slice(0, 16);
+        if (processedSet.has(dedupeHash)) {
+          deduped += 1;
+          continue;
+        }
+        if (!sidecar.entries[key] && Object.keys(sidecar.entries).length >= SIDECAR_ENTRIES_MAX) {
+          return { exitCode: 3, payload: { ok: false, reason: 'sidecar_capacity_exceeded', error: `Sidecar exceeded ${SIDECAR_ENTRIES_MAX} entries` } };
+        }
+        const st = sidecar.entries[key] || {
+          logged_shown: 0,
+          helped_keep: 0,
+          misled_discard: 0,
+          neutral: 0,
+          last_outcome_at: null,
+          utility_q: 0.5,
+        };
+        if (outcome === 'shown') {
+          st.logged_shown = Number(st.logged_shown || 0) + 1;
+        } else if (outcome === 'helped_keep') {
+          st.helped_keep = Number(st.helped_keep || 0) + 1;
+          st.last_outcome_at = nowIso;
+        } else if (outcome === 'misled_discard') {
+          st.misled_discard = Number(st.misled_discard || 0) + 1;
+          st.last_outcome_at = nowIso;
+        } else if (outcome === 'neutral') {
+          st.neutral = Number(st.neutral || 0) + 1;
+          st.last_outcome_at = nowIso;
+        }
+        st.utility_q = computeUtilityQ(st);
+        sidecar.entries[key] = st;
+        processedSet.add(dedupeHash);
+        sidecar.processed_events.push(dedupeHash);
+        applied += 1;
+      }
+
+      if (sidecar.processed_events.length > PROCESSED_EVENTS_MAX) {
+        sidecar.processed_events = sidecar.processed_events.slice(-PROCESSED_EVENTS_MAX);
+      }
+      writeSidecarAtomic(sidecarPath, sidecar);
+      emitJson({
+        ok: true,
+        status: 'feedback_recorded',
+        file: targetPath,
+        sidecar_file: sidecarPath,
+        applied,
+        deduped,
+        entries_count: Object.keys(sidecar.entries).length,
+      }, flags);
+      return null;
+    });
+  });
+  if (lockRes && lockRes.exitCode) {
+    console.log(JSON.stringify(lockRes.payload));
+    process.exit(lockRes.exitCode);
+  }
 }
 
 function parsePlaybookEntries(content) {
@@ -1061,6 +1523,8 @@ async function main() {
     await supersedeLearning(filePath, flags);
   } else if (cmd === 'consolidate') {
     await consolidateLearnings(filePath, flags);
+  } else if (cmd === 'feedback') {
+    await feedbackLearnings(filePath, flags);
   } else if (cmd === 'playbook') {
     await appendPlaybook(filePath, flags);
   } else {

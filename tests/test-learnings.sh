@@ -437,5 +437,109 @@ if (!d.ok || d.status !== "appended" || d.written !== true) process.exit(1);
   && pass "playbook --resolve-origin redirects <worktree>/autoresearch/playbook.md to origin repo without hijacking external paths" \
   || fail "playbook --resolve-origin failed"
 
+# ============================================================================
+# W2-1: LEARNINGS.utility.json MemRL utility Q-value feedback, guards & pruning
+# ============================================================================
+W21_DIR="$TMP_ROOT/w21-repo"
+mkdir -p "$W21_DIR/autoresearch" "$W21_DIR/holdout"
+(cd "$W21_DIR" && git init -q -b main && git config user.email t@example.invalid && git config user.name T && git config commit.gpgsign false)
+W21_MD="$W21_DIR/autoresearch/LEARNINGS.md"
+W21_PB="$W21_DIR/autoresearch/playbook.md"
+node "$LEARNINGS_JS" append "$W21_MD" --type VALIDATED --scope "src/**" --source w21 --summary "Alpha feature heuristic alpha token" >/dev/null
+node "$LEARNINGS_JS" append "$W21_MD" --type VALIDATED --scope "src/**" --source w21 --summary "Beta feature heuristic alpha token" >/dev/null
+node "$LEARNINGS_JS" append "$W21_MD" --type CORRECTION --scope "src/**" --source w21 --summary "Never relax core guard" >/dev/null
+
+# playbook.md / pb: rejected (exit 2)
+set +e
+PB_REJ=$(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_PB" --id "pb:abcdef123456" --outcome shown --event-id e1 2>&1)
+PB_RC=$?
+set -e
+if [[ "$PB_RC" -eq 2 ]] && printf '%s' "$PB_REJ" | grep -q 'unsupported_utility_target'; then
+  pass "W2-1: feedback rejects playbook.md / pb: keys with exit 2"
+else
+  fail "W2-1: expected exit 2 for playbook/pb: (rc=$PB_RC, out=$PB_REJ)"
+fi
+
+# Active run (direct .ar-active) blocks feedback & consolidate --apply, dry-run allowed
+mkdir -p "$W21_DIR/autoresearch/rsi-live"
+printf '2026-12-20T00:00:00Z\n' > "$W21_DIR/autoresearch/rsi-live/.ar-active"
+printf '{"status":"active","holdout_patterns":["holdout/**"]}\n' > "$W21_DIR/autoresearch/rsi-live/rsi-manifest.json"
+set +e
+FB_BLK=$(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-001 --outcome shown --event-id e-live 2>&1); FB_RC=$?
+CA_BLK=$(cd "$W21_DIR" && node "$LEARNINGS_JS" consolidate "$W21_MD" --apply 2>&1); CA_RC=$?
+DR_OK=$(cd "$W21_DIR" && node "$LEARNINGS_JS" consolidate "$W21_MD" 2>&1); DR_RC=$?
+set -e
+if [[ "$FB_RC" -eq 3 && "$CA_RC" -eq 3 && "$DR_RC" -eq 0 ]] && printf '%s' "$FB_BLK" | grep -q 'active_rsi_run_blocked' && printf '%s' "$CA_BLK" | grep -q 'active_rsi_run_blocked'; then
+  pass "W2-1: active RSI run blocks feedback & consolidate --apply (exit 3) while dry-run stays allowed"
+else
+  fail "W2-1: active-run gate failed (fb=$FB_RC, ca=$CA_RC, dr=$DR_RC)"
+fi
+rm -f "$W21_DIR/autoresearch/rsi-live/.ar-active"
+
+# .worktree-runs.json active run blocks feedback
+W21_EXT="$TMP_ROOT/w21-ext-run"
+mkdir -p "$W21_EXT"
+printf '2026-12-20T00:00:00Z\n' > "$W21_EXT/.ar-active"
+printf '{"status":"active"}\n' > "$W21_EXT/rsi-manifest.json"
+printf '[{"run_dir_abs":"%s"}]\n' "$W21_EXT" > "$W21_DIR/autoresearch/.worktree-runs.json"
+set +e
+WT_BLK=$(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-001 --outcome shown --event-id e-wt 2>&1); WT_RC=$?
+set -e
+if [[ "$WT_RC" -eq 3 ]] && printf '%s' "$WT_BLK" | grep -q 'active_rsi_run_blocked'; then
+  pass "W2-1: .worktree-runs.json active run blocks feedback (exit 3)"
+else
+  fail "W2-1: .worktree-runs.json gate failed (rc=$WT_RC, out=$WT_BLK)"
+fi
+rm -f "$W21_DIR/autoresearch/.worktree-runs.json"
+
+# feedback updates utility_q, deduplicates event-id, keeps query zero-write, re-ranks unpinned pool, protects CORRECTION
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-002 --outcome helped_keep --event-id hk1 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-002 --outcome helped_keep --event-id hk2 >/dev/null)
+DUP_OUT=$(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-002 --outcome helped_keep --event-id hk2)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-001 --outcome misled_discard --event-id md1 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-001 --outcome misled_discard --event-id md2 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-001 --outcome misled_discard --event-id md3 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-003 --outcome misled_discard --event-id cm1 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-003 --outcome misled_discard --event-id cm2 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-003 --outcome misled_discard --event-id cm3 >/dev/null)
+
+MD_SHA_1=$(node -e 'const c=require("crypto"),f=require("fs");console.log(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$W21_MD")
+SC_SHA_1=$(node -e 'const c=require("crypto"),f=require("fs");console.log(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$W21_DIR/autoresearch/LEARNINGS.utility.json")
+Q_OUT=$(cd "$W21_DIR" && node "$LEARNINGS_JS" query "$W21_MD" --query "alpha token" --scope "src/**" --limit 5)
+MD_SHA_2=$(node -e 'const c=require("crypto"),f=require("fs");console.log(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$W21_MD")
+SC_SHA_2=$(node -e 'const c=require("crypto"),f=require("fs");console.log(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$W21_DIR/autoresearch/LEARNINGS.utility.json")
+DRY_PRUNE=$(cd "$W21_DIR" && node "$LEARNINGS_JS" consolidate "$W21_MD")
+node -e '
+const dup = JSON.parse(process.argv[1]);
+const q = JSON.parse(process.argv[2]);
+const dry = JSON.parse(process.argv[3]);
+if (dup.deduped !== 1 || dup.applied !== 0) process.exit(1);
+const unpinned = q.entries.filter(e => !e.pinned);
+if (unpinned.length < 2 || unpinned[0].id !== "L-002" || unpinned[1].id !== "L-001") process.exit(2);
+if (!q.entries.some(e => e.pinned && e.id === "L-003")) process.exit(3);
+if (!dry.prune_candidates.some(p => p.key === "L-001")) process.exit(4);
+if (dry.prune_candidates.some(p => p.key === "L-003")) process.exit(5);
+if (!dry.review_only_corrections.some(p => p.key === "L-003")) process.exit(6);
+' "$DUP_OUT" "$Q_OUT" "$DRY_PRUNE" \
+  && [[ "$MD_SHA_1" == "$MD_SHA_2" && "$SC_SHA_1" == "$SC_SHA_2" ]] \
+  && pass "W2-1: feedback dedupes, re-ranks unpinned pool via utility_q, preserves zero-write query & protects [CORRECTION] from prune_candidates" \
+  || fail "W2-1: utility ranking/pruning check failed ($DUP_OUT | $Q_OUT | $DRY_PRUNE)"
+
+# Duplicate fold merges sidecar counters without double-counting on repeat consolidate
+node "$LEARNINGS_JS" append "$W21_MD" --type VALIDATED --scope "src/**" --source w21b --summary "Duplicate utility item" >/dev/null
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-004 --outcome helped_keep --event-id d1 >/dev/null)
+# Manually append an identical-summary newer entry so planConsolidation folds L-004 into L-005
+printf -- '- [2026-12-20] [L-005] [VALIDATED] [scope:src/**] (w21c) Duplicate utility item\n' >> "$W21_MD"
+(cd "$W21_DIR" && node "$LEARNINGS_JS" feedback "$W21_MD" --id L-005 --outcome helped_keep --event-id d2 >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" consolidate "$W21_MD" --apply >/dev/null)
+(cd "$W21_DIR" && node "$LEARNINGS_JS" consolidate "$W21_MD" --apply >/dev/null)
+node -e '
+const fs = require("fs");
+const sc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if ("L-004" in sc.entries || sc.entries["L-005"]?.helped_keep !== 2) process.exit(1);
+' "$W21_DIR/autoresearch/LEARNINGS.utility.json" \
+  && pass "W2-1: consolidate --apply merges folded duplicate utility counters idempotently" \
+  || fail "W2-1: fold counter merge failed"
+
 printf '\nSummary: %d passed, %d failed (total %d)\n' "$PASS" "$FAIL" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

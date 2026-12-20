@@ -9,6 +9,14 @@ SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
 HOOKS_DIR="$PLUGIN_DIR/hooks"
 
 PASS=0; FAIL=0; TOTAL=0
+PYTHON_BIN=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+    PYTHON_BIN="$cand"
+    break
+  fi
+done
+[[ -n "$PYTHON_BIN" ]] || { printf '  FAIL: python3/python unavailable\n' >&2; exit 1; }
 pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
 fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
 assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
@@ -359,7 +367,7 @@ for p02_fb in \
 done
 rm -rf "$DEVIN_NOMAN_WS"
 
-python3 - <<'PY' "$RUN_DIR/rsi-manifest.json"
+"$PYTHON_BIN" - <<'PY' "$RUN_DIR/rsi-manifest.json"
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
@@ -569,6 +577,16 @@ if (!localExec || !JSON.stringify(localExec).includes('eval-guard.cjs')) throw n
 NODE
 if [[ $? -eq 0 ]]; then pass "local install writes valid top-level hooks.v1.json"; else fail "local install writes valid top-level hooks.v1.json"; fi
 [[ -f "$PROJECT_DIR/.devin/skills/autoresearch/SKILL.md" ]] && pass "local install writes .devin/skills/autoresearch" || fail "local install writes .devin/skills/autoresearch"
+
+# W2-1: Devin eval-guard blocks LEARNINGS.utility.json writes and learnings.mjs feedback / consolidate --apply
+DEVIN_W21="$INSTALL_ROOT/devin-w21"
+mkdir -p "$DEVIN_W21/autoresearch/rsi-dw21"
+printf '2026-12-20T00:00:00Z\n' > "$DEVIN_W21/autoresearch/rsi-dw21/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-dw21","status":"active","scope":["src/**"]}\n' "$DEVIN_W21" > "$DEVIN_W21/autoresearch/rsi-dw21/rsi-manifest.json"
+DW21_W=$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s","tool_input":{"file_path":"%s/autoresearch/LEARNINGS.utility.json","content":"{}"}}' "$DEVIN_W21" "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+assert_contains '"decision":"block"' "$DW21_W" "devin eval-guard blocks write to LEARNINGS.utility.json"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node scripts/learnings.mjs feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1")" "devin eval-guard blocks learnings.mjs feedback"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node scripts/learnings.mjs consolidate autoresearch/LEARNINGS.md --apply")" "devin eval-guard blocks learnings.mjs consolidate --apply"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

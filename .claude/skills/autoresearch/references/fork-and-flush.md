@@ -108,7 +108,7 @@ The orchestrator has no fixed iteration budget, so it uses its plateau signal in
 8. **Log.**
    - One TSV row per branch with status `fork-{k}`, carrying that branch's best metric. Start the description
      with `random:` or `guided: <experiment>`.
-   - One row with status `fork-select`, naming the winner, its kind, and whether it beat the incumbent.
+   - One row with status `fork-select`, naming the winner, its kind, and whether it beat the incumbent — prefer the canonical writer `node <skill_dir>/scripts/rsi-gate.mjs fork-prep --manifest <run_dir>/rsi-manifest.json --record-select <results.json>` so the 10-cell TSV description matches `winner=<id> kind=<guided|random|unknown|none> beat=<true|false>`.
 
 The loop's final result is the best metric any branch or the leader ever reached, not the leader's last value.
 
@@ -125,7 +125,7 @@ A fresh-context sub-agent, called once per round before the branches start. It p
   `discard`, `crash`, or `metric-error`. Prefer directions the TSV shows as untried or under-explored over more
   tuning of what already worked.
 
-Over a run, compare wins by kind in the `fork-select` rows. If one kind never wins, move R toward the other.
+Over a run, compare wins by kind in the `fork-select` rows. If one kind never wins, move R toward the other (wired mechanically via `fork-select.mjs plan-branches --guided-history <tsv> --alpha <A>` and `rsi-gate.mjs fork-prep --alpha <A>`; Laplace prior `alpha = 1`, snapped across `0.25 / 0.5 / 0.75` while keeping at least 1 `random` branch for `K >= 2`). When `fork-prep` emits sibling `advisor_hints` (`simplify_recommended`, optional `--include-stone-digest`, or `contrast_excerpt`), pass them **only** to the stateless Advisor / Diagnostician — never into `branches[]` or `random` / `wildcard` workers.
 
 ## Orchestrator
 

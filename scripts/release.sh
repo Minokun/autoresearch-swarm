@@ -104,7 +104,32 @@ const checks = [
 if (checks.some(([actual, expected]) => actual !== expected)) process.exit(1);
 NODE
 
-for suite in test-hooks.sh test-pi.sh test-orchestrator.sh test-regression.sh test-maintenance.sh test-install.sh; do
+EXPECTED_SUITES=(
+  test-antigravity.sh
+  test-assert-eval.sh
+  test-claude-swarm.sh
+  test-codex.sh
+  test-devin.sh
+  test-dsh.sh
+  test-eval-auditor.sh
+  test-hooks.sh
+  test-install.sh
+  test-learnings.sh
+  test-maintenance.sh
+  test-orchestrator.sh
+  test-pi.sh
+  test-regression.sh
+  test-rsi.sh
+  test-swarm-ctl.sh
+)
+ACTUAL_SUITES="$(ls -1 tests/test-*.sh | xargs -n1 basename | LC_ALL=C sort)"
+EXPECTED_SORTED="$(printf '%s\n' "${EXPECTED_SUITES[@]}" | LC_ALL=C sort)"
+if [[ "$ACTUAL_SUITES" != "$EXPECTED_SORTED" ]]; then
+  echo "release error: EXPECTED_SUITES mismatch with tests/test-*.sh" >&2
+  comm -3 <(printf '%s\n' "$EXPECTED_SORTED") <(printf '%s\n' "$ACTUAL_SUITES") >&2 || true
+  exit 1
+fi
+for suite in "${EXPECTED_SUITES[@]}"; do
   bash "tests/$suite"
 done
 
@@ -115,7 +140,7 @@ git commit -m "chore(release): prepare $TAG for explicit publication" \
   -m "Confidence: high" \
   -m "Scope-risk: moderate" \
   -m "Directive: Do not merge, tag, or publish from release preparation automation" \
-  -m "Tested: hooks, orchestrator, regression, maintenance, install, transform parity, version parity" \
+  -m "Tested: all 16 test suites (antigravity, assert-eval, claude-swarm, codex, devin, dsh, eval-auditor, hooks, install, learnings, maintenance, orchestrator, pi, regression, rsi, swarm-ctl), transform parity, version parity" \
   -m "Not-tested: cross-platform matrix runs after PR creation"
 
 git push -u origin "$BRANCH"
@@ -138,7 +163,7 @@ $CHANGELOG
 ### Verified before publication
 - [x] Canonical transform produced no pre-existing drift
 - [x] Claude, OpenCode, Codex, and Muse versions agree
-- [x] Hook, orchestrator, regression, maintenance, and install suites pass
+- [x] All 16 verification suites pass (antigravity, assert-eval, claude-swarm, codex, devin, dsh, eval-auditor, hooks, install, learnings, maintenance, orchestrator, pi, regression, rsi, swarm-ctl)
 - [x] Disposable clean installs execute bundled helpers
 - [ ] Pull-request matrix passes on Linux, macOS, and Windows/Git Bash
 - [ ] Owner explicitly approves merge

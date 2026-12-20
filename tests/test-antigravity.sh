@@ -9,6 +9,14 @@ SKILL_DIR="$PLUGIN_DIR/skills/autoresearch"
 HOOKS_DIR="$PLUGIN_DIR/hooks"
 
 PASS=0; FAIL=0; TOTAL=0
+PYTHON_BIN=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+    PYTHON_BIN="$cand"
+    break
+  fi
+done
+[[ -n "$PYTHON_BIN" ]] || { printf '  FAIL: python3/python unavailable\n' >&2; exit 1; }
 pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
 fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
 assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
@@ -817,7 +825,7 @@ if (!txt.includes("Confirm: 1/6 passed") || !txt.includes("[PROXY_DRIFT]")) proc
 rm -rf "$AGY_BASH_WS"
 
 # reason-round.py workflow syntax, provenance wiring, lightweight mode & host-fence stripping
-python3 -c '
+"$PYTHON_BIN" -c '
 import ast, sys
 p = sys.argv[1]
 with open(p, "r", encoding="utf-8") as fh:
@@ -838,7 +846,7 @@ grep -q 'workflows/reason-round.py' "$SKILL_DIR/reason.md" \
   || fail "reason.md host-fence, skill_dir, or --lightweight check failed"
 
 # Verify reason-round.py resolves blind-judge.mjs without __file__ and fails fast before agent execution
-python3 - "$SKILL_DIR/workflows/reason-round.py" <<'PY' \
+"$PYTHON_BIN" - "$SKILL_DIR/workflows/reason-round.py" <<'PY' \
   && pass "antigravity reason-round.py resolves blind-judge.mjs without __file__ and fails fast before agent execution" \
   || fail "antigravity reason-round.py path-resolution or fail-fast test failed"
 import ast, os, sys, tempfile, types
@@ -911,19 +919,85 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ns4["resolved_blind_judge_script"] is None
 PY
 
-python3 -c '
+"$PYTHON_BIN" -c '
 import ast, sys
 p = sys.argv[1]
 with open(p, "r", encoding="utf-8") as fh:
     compile(fh.read(), p, "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 ' "$SKILL_DIR/workflows/rsi-critic.py" \
   && grep -q 'arm-results.jsonl' "$SKILL_DIR/workflows/rsi-critic.py" \
+  && grep -q 'Guard-Metric Margin Drift' "$SKILL_DIR/workflows/rsi-critic.py" \
   && grep -q 'sim record-probe' "$SKILL_DIR/rsi.md" \
   && grep -q 'arm-results.jsonl' "$SKILL_DIR/rsi.md" \
   && grep -q 'sim record-probe' "$SKILL_DIR/references/algorithm-experiment-protocol.md" \
   && grep -q 'arm-results.jsonl' "$SKILL_DIR/references/algorithm-experiment-protocol.md" \
   && pass "rsi-critic.py, rsi.md, and algorithm-experiment-protocol.md wire arm-results.jsonl and sim record-probe" \
   || fail "rsi-critic.py or multi-arm sweep protocol check failed"
+
+# Verify rsi-critic.py fail-closed guard-margin-drift.json validation on missing/null/empty/stale inc
+"$PYTHON_BIN" - "$SKILL_DIR/workflows/rsi-critic.py" <<'PY' \
+  && pass "antigravity rsi-critic.py validates guard-margin-drift.json fail-closed on missing/null/empty/stale inc" \
+  || fail "antigravity rsi-critic.py guard-margin-drift.json fail-closed check failed"
+import json, os, sys, tempfile, textwrap
+
+wf_path = sys.argv[1]
+src = open(wf_path, "r", encoding="utf-8").read()
+start = src.index("    guard_drift_rules =")
+end = src.index("    verifier_integrity_ok = len(tampered_files) == 0")
+block = textwrap.dedent(src[start:end])
+
+def eval_case(doc_raw, rules=None, inc="abcdef1234567890", ep=1):
+    with tempfile.TemporaryDirectory() as td:
+        rd = os.path.join(td, "autoresearch", "rsi-t")
+        os.makedirs(rd, exist_ok=True)
+        if doc_raw is not None:
+            with open(os.path.join(rd, "guard-margin-drift.json"), "w", encoding="utf-8") as fh:
+                fh.write(doc_raw)
+        manifest = {"guard_metric_rules": ["floor_m >= 0.05"] if rules is None else rules, "rubric_epoch": ep}
+        ns = {"os": os, "json": json, "manifest": manifest, "repo_root": td, "run_dir_rel": "autoresearch/rsi-t", "incumbent_sha": inc}
+        exec("def _f():\n" + "\n".join("    " + ln for ln in block.splitlines()) + "\n    return guard_drift_excerpt\n", ns)
+        return ns["_f"]()
+
+stale = "_guard-margin-drift.json missing or stale for current incumbent_"
+assert eval_case(None) == stale
+assert eval_case(json.dumps({"ep": 1, "n": 2, "inc": None, "r": []})) == stale
+assert eval_case(json.dumps({"ep": 1, "n": 2, "inc": "", "r": []})) == stale
+assert eval_case(json.dumps({"ep": 1, "n": 2, "inc": "000000000000", "r": []})) == stale
+assert eval_case(json.dumps({"ep": True, "n": 2, "inc": "abcdef123456", "r": []})) == stale
+assert eval_case(json.dumps({"ep": 1, "n": -1, "inc": "abcdef123456", "r": []})) == stale
+assert eval_case(json.dumps({"ep": 1, "n": 2, "inc": "abcdef123456", "r": {}})) == stale
+ok_out = eval_case(json.dumps({"ep": 1, "n": 2, "inc": "abcdef123456", "r": [{"k": "floor_m", "w": "ME"}]}))
+assert '"w":"ME"' in ok_out and "abcdef123456" in ok_out
+assert eval_case(None, rules=[]) == "_No guard_metric_rules configured._"
+PY
+
+# Verify rsi-critic.py _build_contrast_excerpt parity and W2-1 utility write-deny
+"$PYTHON_BIN" - "$SKILL_DIR/workflows/rsi-critic.py" <<'PY' \
+  && pass "antigravity rsi-critic.py computes Same-Axis Self-Contrast excerpt matching JS" \
+  || fail "antigravity rsi-critic.py contrast excerpt check failed"
+import json, sys, textwrap
+wf = sys.argv[1]
+src = open(wf, "r", encoding="utf-8").read()
+s = src.index("    # Parity helper matching scripts/rsi-gate.mjs buildContrastExcerpt")
+e = src.index("    # End Same-Axis Self-Contrast helper")
+block = textwrap.dedent(src[s:e])
+sim = {"problems": [{"id": "P1", "attempts": [
+    {"run_dir": "autoresearch/rsi-c", "base_sha": "abcdef123456", "axis": "feat", "status": "guard-fail", "accepted": False, "delta": -0.02, "what": "bad feat"},
+    {"run_dir": "autoresearch\\rsi-c\\", "base_sha": "abcdef123456", "axis": "feat", "status": "keep", "accepted": True, "delta": 0.15, "what": "good feat"},
+]}]}
+ns = {"json": json, "sim_data": sim, "current_run_dir": "autoresearch/rsi-c"}
+exec("def _f():\n" + "\n".join("    " + ln for ln in block.splitlines()) + "\n    return contrast_excerpt\n", ns)
+out = ns["_f"]()
+assert out and "abcdef12" in out and "guard-fail" in out and "good feat" in out
+PY
+
+AGY_W21=$(mktemp -d)
+mkdir -p "$AGY_W21/autoresearch/rsi-aw21"
+printf '2026-12-20T00:00:00Z\n' > "$AGY_W21/autoresearch/rsi-aw21/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-aw21","status":"active","scope":["src/**"]}\n' "$AGY_W21" > "$AGY_W21/autoresearch/rsi-aw21/rsi-manifest.json"
+AGY_W21_OUT=$(printf '{"cwd":"%s","toolCall":{"name":"write_file","args":{"Path":"%s/autoresearch/LEARNINGS.utility.json","Content":"{}"}}}' "$AGY_W21" "$AGY_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+rm -rf "$AGY_W21"
+assert_contains '"deny"' "$AGY_W21_OUT" "antigravity eval-guard denies write to LEARNINGS.utility.json"
 
 grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && grep -q 'holdout record' "$SKILL_DIR/discover.md" \

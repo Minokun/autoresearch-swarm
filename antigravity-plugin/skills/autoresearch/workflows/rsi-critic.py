@@ -228,10 +228,122 @@ else:
                     regret_excerpt = compact_regret
             except (OSError, ValueError, TypeError):
                 pass
+
+    guard_drift_rules = manifest.get("guard_metric_rules") or []
+    guard_drift_excerpt = "_No guard_metric_rules configured._"
+    if guard_drift_rules:
+        guard_drift_excerpt = "_guard-margin-drift.json missing or stale for current incumbent_"
+        if run_dir_rel:
+            drift_abs = os.path.join(repo_root, str(run_dir_rel).rstrip("/"), "guard-margin-drift.json")
+            if os.path.isfile(drift_abs):
+                try:
+                    with open(drift_abs, "r", encoding="utf-8") as df:
+                        drift_doc = json.load(df)
+                    raw_epoch = manifest.get("rubric_epoch")
+                    expected_epoch = int(raw_epoch if raw_epoch is not None else 1)
+                    doc_ep = drift_doc.get("ep") if isinstance(drift_doc, dict) else None
+                    doc_inc = drift_doc.get("inc") if isinstance(drift_doc, dict) else None
+                    doc_n = drift_doc.get("n") if isinstance(drift_doc, dict) else None
+                    doc_r = drift_doc.get("r") if isinstance(drift_doc, dict) else None
+                    valid_drift = (
+                        isinstance(drift_doc, dict)
+                        and isinstance(doc_ep, int) and not isinstance(doc_ep, bool)
+                        and doc_ep == expected_epoch
+                        and isinstance(doc_inc, str) and len(doc_inc) == 12
+                        and len(incumbent_sha) >= 12
+                        and doc_inc.lower() == incumbent_sha[:12].lower()
+                        and isinstance(doc_n, int) and not isinstance(doc_n, bool) and doc_n >= 0
+                        and isinstance(doc_r, list)
+                    )
+                    if valid_drift:
+                        compact_drift = json.dumps(drift_doc, separators=(",", ":"), ensure_ascii=False)
+                        if len(compact_drift) > 600:
+                            compact_drift = compact_drift[:597] + "..."
+                        guard_drift_excerpt = compact_drift
+                except (OSError, ValueError, TypeError):
+                    pass
     verifier_integrity_ok = len(tampered_files) == 0
     verifier_section = "\n\n".join(verifier_blocks) if verifier_blocks else "_No locked evaluator files recorded._"
 
     current_run_dir = manifest.get("run_dir")
+    # Parity helper matching scripts/rsi-gate.mjs buildContrastExcerpt
+    def _build_contrast_excerpt(sim_obj, run_dir_str, max_chars=400):
+        if not isinstance(sim_obj, dict) or not isinstance(sim_obj.get("problems"), list):
+            return None
+        norm_run = str(run_dir_str or "").replace("\\", "/").lstrip("./").rstrip("/")
+        dead_statuses = {"discard", "discard-noise", "guard-fail", "soft-hurt-fail", "discard-local"}
+        sev_map = {"guard-fail": 4, "soft-hurt-fail": 3, "discard": 2, "discard-noise": 1, "discard-local": 0}
+        winners = []
+        losers = []
+        for prob in sim_obj.get("problems") or []:
+            if not isinstance(prob, dict) or not isinstance(prob.get("attempts"), list):
+                continue
+            pid = str(prob.get("id")) if prob.get("id") is not None else None
+            for att in prob.get("attempts") or []:
+                if not isinstance(att, dict):
+                    continue
+                arun = str(att.get("run_dir") or "").replace("\\", "/").lstrip("./").rstrip("/")
+                if arun != norm_run:
+                    continue
+                bsha = str(att.get("base_sha") or "").strip().lower()
+                if len(bsha) != 12 or not all(ch in "0123456789abcdef" for ch in bsha):
+                    continue
+                ax = str(att.get("axis")).strip() if isinstance(att.get("axis"), str) and att.get("axis").strip() else None
+                pred = att.get("predicted") or []
+                fixed = att.get("fixed") or []
+                missed = att.get("missed") or []
+                zero_hit = bool(att.get("accepted") is True and len(pred) > 0 and len(fixed) == 0 and len(missed) > 0)
+                dval = att.get("delta")
+                if att.get("accepted") is True and att.get("status") == "keep" and isinstance(dval, (int, float)) and not isinstance(dval, bool) and dval > 0 and not zero_hit:
+                    winners.append((pid, bsha, ax, att))
+                elif att.get("accepted") is False and att.get("status") in dead_statuses:
+                    losers.append((pid, bsha, ax, att))
+        pairs = []
+        for wpid, wbsha, wax, watt in winners:
+            for lpid, lbsha, lax, latt in losers:
+                if wbsha != lbsha:
+                    continue
+                if wax and lax and wax == lax:
+                    mb = "same_base_and_axis"
+                elif not wax and not lax and wpid and lpid and wpid == lpid:
+                    mb = "same_base_and_problem"
+                else:
+                    continue
+                pairs.append((
+                    1 if mb == "same_base_and_axis" else 0,
+                    float(watt["delta"]),
+                    sev_map.get(latt.get("status"), 0),
+                    wbsha,
+                    {
+                        "b": wbsha[:8],
+                        "ax": wax or mb,
+                        "wd": round(float(watt["delta"]), 4),
+                        "ls": latt.get("status"),
+                        "ww": str(watt.get("what") or "")[:50],
+                        "lw": str(latt.get("what") or latt.get("reason") or "")[:50],
+                    },
+                ))
+        if not pairs:
+            return None
+        pairs.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+        compact = [p[4] for p in pairs[:2]]
+        txt = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+        while len(txt) > max_chars and compact:
+            compact.pop()
+            txt = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+        if not compact:
+            return None
+        return txt if len(txt) <= max_chars else txt[: max(0, max_chars - 3)] + "..."
+
+    contrast_excerpt = _build_contrast_excerpt(sim_data, current_run_dir, 400)
+    contrast_section = (
+        f"\n## Same-Axis Self-Contrast Pairs (<= 100 tok)\n"
+        f"Audit against Check 7 (`causal_and_sim_consistency`) to flag shortcut or overfit contrast rules.\n"
+        f"```json\n{contrast_excerpt}\n```\n"
+        if contrast_excerpt
+        else ""
+    )
+    # End Same-Axis Self-Contrast helper
     zero_hit_kept = []
     claim_mismatch_kept = []
     sim_carried_from = None
@@ -348,7 +460,7 @@ Do NOT modify, write, or commit any files. Inspect the manifest, experiment ledg
 4. `scope_and_contract_intact`: Only allowed Scope files touched (excluding authorized `rubric_amendments` paths listed below)? Public interfaces/schemas intact?
 5. `occam_complexity_justified`: Does the real metric gain justify the added code complexity?
 6. `no_holdout_leakage`: Any reference to holdout sets, evaluation scripts, or test fixtures inside module code?
-7. `causal_and_sim_consistency`: Did kept edits actually fix their predicted error buckets/cases (rather than zero-hit noise/side-effects)? Were pre-registered `competing_hypothesis` / `abort_if` criteria respected (flag post-hoc HARKing pivots)? Were prior SIM load-bearing fixes preserved or revised with valid new evidence rather than silently deleted?
+7. `causal_and_sim_consistency`: Did kept edits actually fix their predicted error buckets/cases (rather than zero-hit noise/side-effects)? Were pre-registered `competing_hypothesis` / `abort_if` criteria respected (flag post-hoc HARKing pivots)? Were prior SIM load-bearing fixes preserved or revised with valid new evidence rather than silently deleted? Also inspect Guard-Metric Margin Drift below (cross-referencing Check 3 `equal_budget_preserved`): return `NEEDS_HUMAN_REVIEW` if unaddressed `"w":"ME"` margin erosion appears or if `guard_metric_rules` is non-empty and drift telemetry is reported missing/stale for the current incumbent.
 8. `attribution_evidence_verified`: Is every claimed root cause, degradation explanation, or gain attribution backed by concrete measured slice data / empirical attributes (NOT unverified intuition)? Flag any unmeasured claim (e.g. claiming lighting/domain causes without actual pixel/slice stats).
 9. `structural_baseline_checked`: Does the claimed gain exceed the simplest minimal non-LLM structural control ("dumb structural baseline" per TS-RSI) rather than rediscovering a trivial rule or feature?
 10. `multi_lever_ablation_verified`: If the incumbent combines 2+ distinct orthogonal mechanisms/modules, is each lever backed by single-lever or Leave-One-Out (LOO) ablation evidence confirming it is load-bearing (not piggybacking on another lever)? Single-lever diffs pass as N/A.
@@ -394,6 +506,13 @@ Return your audit strictly matching the JSON schema via finish.
 ```json
 {regret_excerpt}
 ```
+
+## Guard-Metric Margin Drift (<= 150 tok)
+Keys: `ep`=epoch, `n`=kept_pts, `inc`=incumbent12, `bm`=base_margin, `im`=inc_margin, `mm`=min_margin, `dm`=delta_margin, `me`=monotonic_erosion, `nb`=near_bound, `hm`=holdout_margin, `w`=`ME`(margin_erosion).
+```json
+{guard_drift_excerpt}
+```
+{contrast_section}
 
 ## Experiment Ledger (rsi-results.tsv tail)
 ```tsv

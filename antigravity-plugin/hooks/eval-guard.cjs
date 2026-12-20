@@ -40,7 +40,9 @@ const CONTROL_PLANE_FILES = new Set([
   'last_rejected_items.json',
   'regret-digest.json',
   'regret-streaks.json',
-  'eval-amendments.json'
+  'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -59,7 +61,9 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'last_rejected_items.json',
   'regret-digest.json',
   'regret-streaks.json',
-  'eval-amendments.json'
+  'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json'
 ]);
 
 function toPosix(p) {
@@ -260,9 +264,15 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
     (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+  const isUtilitySidecar = utilityRoots.some((rootDir) => {
+    const r = toPosix(path.relative(rootDir, absTarget));
+    return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);
+  });
+  const isUtilitySidecarJson = utilityRoots.some((rootDir) => toPosix(path.relative(rootDir, absTarget)) === 'autoresearch/LEARNINGS.utility.json');
 
   if (isRead) {
-    if (isRunSim || isPersistentSim || isHoldoutLedger) {
+    if (isRunSim || isPersistentSim || isHoldoutLedger || isUtilitySidecarJson) {
       return { decision: 'allow' };
     }
     if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
@@ -308,6 +318,12 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     return {
       decision: 'deny',
       reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs holdout' / 'finalize' and cannot be hand-edited during an active RSI run.`
+    };
+  }
+  if (isUtilitySidecar) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'learnings.mjs feedback' / 'consolidate --apply' and cannot be hand-edited during an active RSI run.`
     };
   }
   if (

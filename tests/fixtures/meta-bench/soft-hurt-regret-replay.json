@@ -1,0 +1,41 @@
+{
+  "fixture": "soft-hurt-regret-replay",
+  "version": "1.0.0",
+  "description": "Parity-checked mirror of rsi-gate.mjs Soft-HURT and high-cost-flip rules verifying 100% agreement against real `rsi-gate.mjs evaluate` under default enforce config.",
+  "cases": [
+    {
+      "name": "high_cost_flip_must_reject",
+      "base_metric": 0.70,
+      "cand_metric": 0.90,
+      "expected_high_cost_flip_count": 1,
+      "expected_accept": false,
+      "base_items": [
+        { "id": "c1", "score": 1.0, "passed": true, "high_cost_error": false },
+        { "id": "c2", "score": 0.2, "passed": false, "high_cost_error": false },
+        { "id": "c3", "score": 0.2, "passed": false, "high_cost_error": false },
+        { "id": "c4", "score": 0.2, "passed": false, "high_cost_error": false }
+      ],
+      "cand_items": [
+        { "id": "c1", "score": 0.0, "passed": false, "high_cost_error": true },
+        { "id": "c2", "score": 1.0, "passed": true, "high_cost_error": false },
+        { "id": "c3", "score": 1.0, "passed": true, "high_cost_error": false },
+        { "id": "c4", "score": 1.0, "passed": true, "high_cost_error": false }
+      ]
+    },
+    {
+      "name": "clean_gain_must_keep",
+      "base_metric": 0.70,
+      "cand_metric": 0.85,
+      "expected_high_cost_flip_count": 0,
+      "expected_accept": true,
+      "base_items": [
+        { "id": "c1", "score": 1.0, "passed": true, "high_cost_error": false },
+        { "id": "c2", "score": 0.2, "passed": false, "high_cost_error": false }
+      ],
+      "cand_items": [
+        { "id": "c1", "score": 1.0, "passed": true, "high_cost_error": false },
+        { "id": "c2", "score": 0.9, "passed": true, "high_cost_error": false }
+      ]
+    }
+  ]
+}

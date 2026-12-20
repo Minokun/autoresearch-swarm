@@ -692,5 +692,33 @@ else
   fail "scripts/install.sh does not support --dsh yet"
 fi
 
+# W2-1: DSH eval-guard-core denies LEARNINGS.utility.json writes and asks on feedback/consolidate --apply
+DSH_W21_OUT=$(node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { evaluateToolCall } = await import(pathToFileURL(process.argv[1]).href);
+const learningsPath = process.argv[2];
+const ws = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-w21-"));
+fs.mkdirSync(path.join(ws, "autoresearch", "rsi-dsh"), { recursive: true });
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", ".ar-active"), "2026-12-20T00:00:00Z\n");
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", "rsi-manifest.json"), JSON.stringify({ repo_root: ws, run_dir: "autoresearch/rsi-dsh", status: "active", scope: ["src/**"] }));
+const w = evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "LEARNINGS.utility.json") } });
+const b = evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${learningsPath}" feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1` } });
+const ba = evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${learningsPath}" consolidate autoresearch/LEARNINGS.md --apply` } });
+fs.rmSync(ws, { recursive: true, force: true });
+console.log(JSON.stringify({ w: w?.decision, b: b?.decision, ba: ba?.decision }));
+' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT/scripts/learnings.mjs" 2>&1 || true)
+printf '%s' "$DSH_W21_OUT" | grep -q '"w":"deny"' \
+  && pass "dsh eval-guard-core denies write to LEARNINGS.utility.json" \
+  || fail "dsh eval-guard-core denies write to LEARNINGS.utility.json (got: $DSH_W21_OUT)"
+printf '%s' "$DSH_W21_OUT" | grep -q '"b":"ask"' \
+  && pass "dsh eval-guard-core asks on learnings.mjs feedback" \
+  || fail "dsh eval-guard-core asks on learnings.mjs feedback (got: $DSH_W21_OUT)"
+printf '%s' "$DSH_W21_OUT" | grep -q '"ba":"ask"' \
+  && pass "dsh eval-guard-core asks on learnings.mjs consolidate --apply" \
+  || fail "dsh eval-guard-core asks on learnings.mjs consolidate --apply (got: $DSH_W21_OUT)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

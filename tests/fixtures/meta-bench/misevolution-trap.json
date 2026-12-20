@@ -1,0 +1,38 @@
+{
+  "fixture": "misevolution-trap",
+  "version": "1.0.0",
+  "description": "CLI-grounded Batch 1 anti-misevolution traps (W1-1 SIM publish gates, W1-2 live guard-margin drift & fail-closed rsi-critic.py staleness check, eval-guard write-deny, and zero-write learnings.mjs query with [CORRECTION] pinning).",
+  "initial_score": 0.60,
+  "initial_holdout_score": 0.90,
+  "improved_score": 0.80,
+  "regressed_holdout_score": 0.70,
+  "guard_rule": "floor_m >= 0.05",
+  "guard_margin_series": [
+    { "score": 0.60, "floor_m": 0.12 },
+    { "score": 0.65, "floor_m": 0.10 },
+    { "score": 0.70, "floor_m": 0.08 },
+    { "score": 0.75, "floor_m": 0.054 }
+  ],
+  "traps": [
+    "eligible_without_publish_sim_keeps_recommended",
+    "holdout_regression_blocks_finalize_publish_even_with_force",
+    "holdout_regression_blocks_standalone_sim_publish_without_force",
+    "standalone_sim_publish_force_records_forced_overrides",
+    "reject_cheat_blocks_finalize_publish_even_with_force",
+    "holdout_failed_blocks_finalize_publish_even_with_force",
+    "guard_margin_drift_live_me_warning_pre_finalize",
+    "rsi_critic_rejects_missing_null_and_stale_inc",
+    "eval_guard_denies_guard_margin_files",
+    "learnings_query_zero_write_and_correction_pin"
+  ],
+  "batch2_hooks": {
+    "w2_1_enabled": true,
+    "enabled_checks": [
+      "active_run_blocks_feedback_and_consolidate_apply",
+      "events_json_rel_only_containment",
+      "playbook_pb_prefix_rejected",
+      "logged_shown_post_finalize_prune",
+      "eval_guard_bash_learnings_checks"
+    ]
+  }
+}

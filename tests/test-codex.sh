@@ -13,6 +13,14 @@ HOOKS_DIR="$PLUGIN_DIR/hooks"
 INSTALL="$REPO_ROOT/scripts/install.sh"
 
 PASS=0; FAIL=0; TOTAL=0
+PYTHON_BIN=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+    PYTHON_BIN="$cand"
+    break
+  fi
+done
+[[ -n "$PYTHON_BIN" ]] || { printf '  FAIL: python3/python unavailable\n' >&2; exit 1; }
 pass() { printf '  PASS: %s\n' "$1"; PASS=$((PASS + 1)); TOTAL=$((TOTAL + 1)); }
 fail() { printf '  FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); TOTAL=$((TOTAL + 1)); }
 assert_eq() { [[ "$1" == "$2" ]] && pass "$3" || fail "$3 (expected '$1', got '$2')"; }
@@ -473,7 +481,7 @@ OUT=$(run_hook subagent-context.cjs "{\"hook_event_name\":\"SubagentStart\",\"cw
 assert_eq '{}' "$OUT" "subagent-context: passes when idle"
 
 # Closed RSI & terminal handoff deactivation
-python3 - <<'PY' "$RUN_DIR/rsi-manifest.json"
+"$PYTHON_BIN" - <<'PY' "$RUN_DIR/rsi-manifest.json"
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
@@ -617,6 +625,16 @@ assert_eq "0" "$?" "install --codex --local exits 0"
   && [[ -f "$CODEX_LOCAL/.codex/hooks.json" ]] \
   && pass "local install writes .codex/{skills,agents,hooks,hooks.json}" \
   || fail "local install writes .codex/{skills,agents,hooks,hooks.json}"
+
+# W2-1: Codex eval-guard denies LEARNINGS.utility.json writes and gates feedback/consolidate --apply
+CODEX_W21="$TMP_ROOT/codex-w21"
+mkdir -p "$CODEX_W21/autoresearch/rsi-cw21"
+printf '2026-12-20T00:00:00Z\n' > "$CODEX_W21/autoresearch/rsi-cw21/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-cw21","status":"active","scope":["src/**"]}\n' "$CODEX_W21" > "$CODEX_W21/autoresearch/rsi-cw21/rsi-manifest.json"
+CW21_W=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"file_path\":\"$CODEX_W21/autoresearch/LEARNINGS.utility.json\",\"content\":\"{}\"}}" "$CODEX_W21")
+assert_contains '"deny"' "$CW21_W" "codex eval-guard denies write to LEARNINGS.utility.json"
+CW21_FB=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/learnings.mjs\\\" feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1\"}}" "$CODEX_W21")
+assert_contains '"ask"' "$CW21_FB" "codex eval-guard gates learnings.mjs feedback with ask"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

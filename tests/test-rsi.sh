@@ -3914,5 +3914,275 @@ if (p.arm_results_count !== 2 || p.arm_results_truncated !== false) process.exit
 if (!p.arm_results_excerpt.includes("arm_a") || !p.arm_results_excerpt.includes("arm_b")) process.exit(2);
 ' "$CP_WITH_ARM" && pass "25c: critic-packet attaches arm_results_count and excerpt when arm-results.jsonl exists" || fail "25c present failed ($CP_WITH_ARM)"
 
+# ============================================================================
+# 26. W1-1 Anti-Misevolution SIM Publish Gate & 3-way cmdFinalize emit
+# ============================================================================
+R_W11="$TMP_ROOT/repo_w11"
+init_test_repo "$R_W11"
+mkdir -p "$R_W11/src" "$R_W11/eval"
+cp "$R_P25/eval/verify_p25.mjs" "$R_P25/eval/holdout_regr.mjs" "$R_P25/eval/holdout_ok.mjs" "$R_W11/eval/"
+printf '{"score":0.60,"holdout_score":0.90}\n' > "$R_W11/src/mod.json"
+(cd "$R_W11" && git add -A && git commit -qm "w11 fixture")
+
+# Eligible without --publish-sim keeps sim_publish_recommended:true + sim_publish_cmd
+(cd "$R_W11" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w11-ok --goal "w11 ok" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_ok.mjs" --no-fork >/dev/null)
+(cd "$R_W11" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w11-ok/rsi-manifest.json --baseline >/dev/null)
+FIN_W11_OK=$(cd "$R_W11" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-w11-ok/rsi-manifest.json --holdout-id w11-ok)
+node -e '
+const f = JSON.parse(process.argv[1]);
+if (!f.ok || f.sim_publish_recommended !== true || typeof f.sim_publish_cmd !== "string" || "sim_publish_blocked_reason" in f) process.exit(1);
+' "$FIN_W11_OK" && pass "26a: eligible finalize without --publish-sim preserves sim_publish_recommended:true and sim_publish_cmd" || fail "26a failed ($FIN_W11_OK)"
+
+# Holdout regression with --publish-sim --force MUST refuse publish and NOT write persistent SIM
+(cd "$R_W11" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w11-reg --goal "w11 reg" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_p25.mjs" --holdout-cmd "node eval/holdout_regr.mjs" --no-fork >/dev/null)
+(cd "$R_W11" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w11-reg/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.80,"holdout_score":0.70}\n' > "$R_W11/src/mod.json"
+(cd "$R_W11" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w11-reg/rsi-manifest.json --iteration 1 --problem-name "Overfit" --description "overfit change" >/dev/null)
+FIN_W11_REG=$(cd "$R_W11" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-w11-reg/rsi-manifest.json --holdout-id w11-reg --publish-sim --force)
+node -e '
+const fs = require("fs");
+const f = JSON.parse(process.argv[1]);
+const simOut = process.argv[2];
+if (!f.ok || f.sim_published || f.sim_publish_recommended !== false || "sim_publish_cmd" in f) process.exit(1);
+if (f.sim_publish_blocked_reason !== "holdout-regression") process.exit(2);
+if (f.distillation_hint?.validated_suppressed_reason !== "holdout-regression") process.exit(3);
+if (fs.existsSync(simOut)) process.exit(4);
+' "$FIN_W11_REG" "$R_W11/autoresearch/sim/src.json" && pass "26b: finalize --publish-sim --force refuses publish on holdout-regression and leaves persistent SIM unwritten" || fail "26b failed ($FIN_W11_REG)"
+
+# Standalone sim publish fails without --force and records forced_overrides with --force
+PUB_W11_NOFORCE=$(cd "$R_W11" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-w11-reg/rsi-manifest.json 2>&1 || true)
+if (cd "$R_W11" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-w11-reg/rsi-manifest.json >/dev/null 2>&1); then
+  fail "26c: standalone sim publish unexpectedly succeeded without --force"
+elif printf '%s' "$PUB_W11_NOFORCE" | grep -q 'regressed'; then
+  pass "26c: standalone sim publish exits non-zero on holdout-regression without --force"
+else
+  fail "26c: unexpected error output ($PUB_W11_NOFORCE)"
+fi
+
+PUB_W11_FORCE=$(cd "$R_W11" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-w11-reg/rsi-manifest.json --force)
+node -e '
+const fs = require("fs");
+const p = JSON.parse(process.argv[1]);
+const localSim = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const persSim = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (!p.ok || p.forced_override?.reason !== "holdout-regression") process.exit(1);
+if (!Array.isArray(localSim.forced_overrides) || !localSim.forced_overrides.some(o => o.reason === "holdout-regression")) process.exit(2);
+if (!Array.isArray(persSim.forced_overrides) || !persSim.forced_overrides.some(o => o.reason === "holdout-regression")) process.exit(3);
+' "$PUB_W11_FORCE" "$R_W11/autoresearch/rsi-w11-reg/sim-memory.json" "$R_W11/autoresearch/sim/src.json" \
+  && pass "26d: standalone sim publish --force records forced_overrides in both run-local and persistent SIM" \
+  || fail "26d failed ($PUB_W11_FORCE)"
+
+# ============================================================================
+# 27. W1-2 Longitudinal Guard-Metric Margin Drift Telemetry
+# ============================================================================
+R_W12="$TMP_ROOT/repo_w12"
+init_test_repo "$R_W12"
+mkdir -p "$R_W12/src" "$R_W12/eval"
+cat > "$R_W12/eval/verify_w12.mjs" <<'JS'
+import fs from 'node:fs';
+const d = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({
+  metric: d.score,
+  guard_passed: true,
+  guard_metrics: {
+    floor_m: d.floor_m,
+    ...(d.extra || {}),
+  },
+}));
+JS
+cat > "$R_W12/eval/holdout_w12.mjs" <<'JS'
+import fs from 'node:fs';
+const d = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+console.log(JSON.stringify({
+  metric: d.score,
+  guard_passed: true,
+  guard_metrics: { floor_m: d.floor_m - 0.002 },
+}));
+JS
+printf '{"score":0.60,"floor_m":0.12}\n' > "$R_W12/src/mod.json"
+(cd "$R_W12" && git add -A && git commit -qm "w12 fixture")
+(cd "$R_W12" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w12 --goal "w12 drift" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_w12.mjs" --holdout-cmd "node eval/holdout_w12.mjs" --guard-metric "floor_m >= 0.05; verify.floor_m >= 0.05" --no-fork >/dev/null)
+(cd "$R_W12" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.65,"floor_m":0.10}\n' > "$R_W12/src/mod.json"
+(cd "$R_W12" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12/rsi-manifest.json --iteration 1 --problem-name "Step 1" --description "s1" >/dev/null)
+printf '{"score":0.70,"floor_m":0.08}\n' > "$R_W12/src/mod.json"
+(cd "$R_W12" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12/rsi-manifest.json --iteration 2 --problem-name "Step 2" --description "s2" >/dev/null)
+printf '{"score":0.75,"floor_m":0.054}\n' > "$R_W12/src/mod.json"
+EV_W12_3=$(cd "$R_W12" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12/rsi-manifest.json --iteration 3 --problem-name "Step 3" --description "s3")
+INC_W12_3=$(node -e 'console.log(JSON.parse(process.argv[1]).commit.slice(0,12))' "$EV_W12_3")
+node -e '
+const fs = require("fs");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (d.ep !== 1 || d.n !== 3 || d.inc !== process.argv[2]) process.exit(1);
+const unp = d.r.find(x => x.k === "floor_m");
+if (!unp || !unp.me || !unp.nb || unp.w !== "ME") process.exit(2);
+if (JSON.stringify(d).length > 600) process.exit(3);
+' "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json" "$INC_W12_3" \
+  && pass "27a: live guard-margin-drift.json flags monotonic erosion (me, nb, w=ME) pre-finalize within 600 chars" \
+  || fail "27a failed ($(cat "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json" 2>/dev/null || echo missing))"
+
+# cmdBrief must stay side-effect-free on guard-margin-drift.json
+DRIFT_SHA_BEFORE=$(node -e 'const c=require("crypto"),fs=require("fs");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json")
+(cd "$R_W12" && node "$RSI_GATE" brief --manifest autoresearch/rsi-w12/rsi-manifest.json --out "$TMP_ROOT/w12-brief.md" >/dev/null)
+DRIFT_SHA_AFTER=$(node -e 'const c=require("crypto"),fs=require("fs");console.log(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json")
+if [[ "$DRIFT_SHA_BEFORE" == "$DRIFT_SHA_AFTER" ]] && grep -q 'N/A (stage-prefixed)' "$TMP_ROOT/w12-brief.md"; then
+  pass "27b: cmdBrief is side-effect-free and marks stage-prefixed rules holdout_comparable:false"
+else
+  fail "27b failed"
+fi
+
+# finalize refreshes guard-margin-drift.json with hm on unprefixed keys only
+(cd "$R_W12" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-w12/rsi-manifest.json --holdout-id w12-h >/dev/null)
+node -e '
+const fs = require("fs");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const unp = d.r.find(x => x.k === "floor_m");
+const pref = d.r.find(x => x.k === "verify.floor_m");
+if (typeof unp?.hm !== "number") process.exit(1);
+if (pref && "hm" in pref) process.exit(2);
+' "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json" \
+  && pass "27c: finalize refreshes hm on unprefixed rules only" \
+  || fail "27c failed ($(cat "$R_W12/autoresearch/rsi-w12/guard-margin-drift.json"))"
+
+# 600-char cap truncation preserves ep/n/inc + tail-seek 256 KiB test
+R_W12_CAP="$TMP_ROOT/repo_w12_cap"
+init_test_repo "$R_W12_CAP"
+mkdir -p "$R_W12_CAP/src" "$R_W12_CAP/eval"
+cat > "$R_W12_CAP/eval/verify_cap.mjs" <<'JS'
+import fs from 'node:fs';
+const d = JSON.parse(fs.readFileSync('src/mod.json', 'utf8'));
+const gm = {};
+for (let i = 1; i <= 12; i++) gm[`very_long_guard_metric_name_${i}`] = d.v;
+console.log(JSON.stringify({ metric: d.score, guard_passed: true, guard_metrics: gm }));
+JS
+RULES_CAP=$(node -e 'console.log(Array.from({length:12},(_,i)=>`very_long_guard_metric_name_${i+1} <= 10`).join("; "))')
+printf '{"score":0.5,"v":5}\n' > "$R_W12_CAP/src/mod.json"
+(cd "$R_W12_CAP" && git add -A && git commit -qm "w12 cap fixture")
+(cd "$R_W12_CAP" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w12-cap --goal "w12 cap" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_cap.mjs" --guard-metric "$RULES_CAP" --no-fork >/dev/null)
+(cd "$R_W12_CAP" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12-cap/rsi-manifest.json --baseline >/dev/null)
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const pad = JSON.stringify({ rubric_epoch: 99, source: "keep", iteration: 0, sha: "000000000000", pad: "x".repeat(200), margins: [] }) + "\n";
+fs.writeFileSync(p, pad.repeat(1400) + fs.readFileSync(p, "utf8"));
+' "$R_W12_CAP/autoresearch/rsi-w12-cap/guard-margins.jsonl"
+printf '{"score":0.6,"v":9.5}\n' > "$R_W12_CAP/src/mod.json"
+(cd "$R_W12_CAP" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w12-cap/rsi-manifest.json --iteration 1 --problem-name "Cap" --description "cap" >/dev/null)
+node -e '
+const fs = require("fs");
+const raw = fs.readFileSync(process.argv[1], "utf8").trim();
+const d = JSON.parse(raw);
+if (raw.length > 600) process.exit(1);
+if (d.ep !== 1 || typeof d.n !== "number" || !/^[0-9a-f]{12}$/.test(d.inc)) process.exit(2);
+if (!d.tr || !d.log_tr || d.tot !== 12) process.exit(3);
+' "$R_W12_CAP/autoresearch/rsi-w12-cap/guard-margin-drift.json" \
+  && pass "27d: guard-margin-drift.json enforces <=600-char cap (tr=true, tot=12) and 256 KiB tail-seek (log_tr=true)" \
+  || fail "27d failed ($(cat "$R_W12_CAP/autoresearch/rsi-w12-cap/guard-margin-drift.json"))"
+
+# ============================================================================
+# 28. W1-3 Pareto + Complementarity Stepping-Stone & Synthesis Digest
+# ============================================================================
+R_W13="$TMP_ROOT/repo_w13"
+init_test_repo "$R_W13"
+mkdir -p "$R_W13/src" "$R_W13/eval" "$R_W13/holdout"
+printf '{"score":0.50}\n' > "$R_W13/src/mod.json"
+printf '{"secret":1}\n' > "$R_W13/holdout/sealed.json"
+cat > "$R_W13/eval/verify_w13.mjs" <<'JS'
+import fs from 'node:fs';
+console.log(JSON.stringify({ metric: JSON.parse(fs.readFileSync('src/mod.json','utf8')).score, guard_passed: true }));
+JS
+(cd "$R_W13" && git add -A && git commit -qm "w13 init")
+(cd "$R_W13" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w13 --goal "w13" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_w13.mjs" --holdout "holdout/**" --no-fork >/dev/null)
+(cd "$R_W13" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w13/rsi-manifest.json --baseline >/dev/null)
+
+# Raw-share TV + passed:null fallback + diagnostics holdout deny (exit 3)
+printf '{"top_error_buckets":[{"bucket":"glare","share":0.40},{"bucket":"blur","share":0.20}],"item_scores":[{"id":"i1","score":0.5,"passed":null}]}\n' > "$R_W13/diag_a.json"
+printf '{"top_error_buckets":[{"bucket":"occluded","share":0.50}]}\n' > "$R_W13/diag_b.json"
+set +e
+(cd "$R_W13" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-w13/rsi-manifest.json --sha s_bad --metric 0.6 --orthogonal-metric "rec=0.8:higher_is_better" --axis a1 --summary bad --guard-passed true --diagnostics holdout/sealed.json >/dev/null 2>&1)
+DIAG_DENY_RC=$?
+set -e
+[[ "$DIAG_DENY_RC" -eq 3 ]] && pass "28a: stepping-stone --diagnostics rejects holdout path with exit 3" || fail "28a failed (rc=$DIAG_DENY_RC)"
+
+(cd "$R_W13" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-w13/rsi-manifest.json --sha s1 --metric 0.60 --orthogonal-metric "rec=0.80:higher_is_better" --axis a1 --files src/a.js --summary "stone one" --guard-passed true --diagnostics diag_a.json --niche-mode pareto --max-capacity 3 >/dev/null)
+(cd "$R_W13" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-w13/rsi-manifest.json --sha s2 --metric 0.65 --orthogonal-metric "rec=0.72:higher_is_better" --axis a1 --files src/b.js --summary "stone two" --guard-passed true --diagnostics diag_b.json >/dev/null)
+(cd "$R_W13" && node "$RSI_GATE" stepping-stone add --manifest autoresearch/rsi-w13/rsi-manifest.json --sha s3 --metric 0.45 --orthogonal-metric "unique_lat=10:lower_is_better" --axis a2 --files src/c.js --summary "singleton orth" --guard-passed true >/dev/null)
+W13_LIST=$(cd "$R_W13" && node "$RSI_GATE" stepping-stone list --manifest autoresearch/rsi-w13/rsi-manifest.json)
+W13_DIGEST=$(cd "$R_W13" && node "$RSI_GATE" stepping-stone digest --manifest autoresearch/rsi-w13/rsi-manifest.json)
+node -e '
+const d = JSON.parse(process.argv[1]);
+const dig = process.argv[2];
+if (d.niche_mode !== "pareto" || d.stones_count !== 3) process.exit(1);
+const s1 = d.stones.find(s => s.sha === "s1");
+if (s1.behavior_sig.basis !== "top_error_buckets" || Math.abs(s1.behavior_sig.other_mass - 0.40) > 1e-4) process.exit(2);
+const pair = d.disjoint_pairs.find(p => (p.a === "s1" && p.b === "s2") || (p.a === "s2" && p.b === "s1"));
+if (!pair || typeof pair.behavior_complementarity !== "number" || pair.behavior_complementarity <= 0) process.exit(3);
+if (dig.length > 1200 || !dig.includes("Advisory only")) process.exit(4);
+' "$W13_LIST" "$W13_DIGEST" && pass "28b: pareto mode, raw-share other_mass, passed:null fallback, complementarity pair, and <=1200-char digest work" || fail "28b failed ($W13_LIST)"
+
+W13_PRUNE=$(cd "$R_W13" && node "$RSI_GATE" stepping-stone prune --manifest autoresearch/rsi-w13/rsi-manifest.json --all-superseded)
+node -e '
+const p = JSON.parse(process.argv[1]);
+if (p.kept_uncomparable_singleton !== 1) process.exit(1);
+' "$W13_PRUNE" && pass "28c: stepping-stone prune --all-superseded preserves singleton uncomparable orthogonal stones" || fail "28c failed ($W13_PRUNE)"
+
+# ============================================================================
+# 29. W1-4 Adaptive Guided R, --record-select 10-cell TSV & simplifyAdvisory
+# ============================================================================
+R_W14="$TMP_ROOT/repo_w14"
+init_test_repo "$R_W14"
+mkdir -p "$R_W14/src" "$R_W14/eval"
+printf '{"score":0.50}\n' > "$R_W14/src/mod.json"
+cp "$R_W13/eval/verify_w13.mjs" "$R_W14/eval/verify_w14.mjs"
+(cd "$R_W14" && git add -A && git commit -qm "w14 init")
+(cd "$R_W14" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w14 --goal "w14" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_w14.mjs" --max-fork-rounds 3 >/dev/null)
+(cd "$R_W14" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w14/rsi-manifest.json --baseline >/dev/null)
+printf '{"all_failed":false,"beat_incumbent":true,"winner":"fork-1","kind":"random","best_metric":0.55,"best_sha":"aaaaaaaaaaaa","delta":0.05}\n' > "$R_W14/sel1.json"
+printf '{"all_failed":false,"beat_incumbent":true,"winner":"fork-2","kind":"random","best_metric":0.60,"best_sha":"bbbbbbbbbbbb","delta":0.05}\n' > "$R_W14/sel2.json"
+(cd "$R_W14" && node "$RSI_GATE" fork-prep --manifest autoresearch/rsi-w14/rsi-manifest.json --record-select sel1.json >/dev/null)
+W14_FP=$(cd "$R_W14" && node "$RSI_GATE" fork-prep --manifest autoresearch/rsi-w14/rsi-manifest.json --record-select sel2.json --alpha 1)
+node -e '
+const f = JSON.parse(process.argv[1]);
+if (f.loop_control.max_fork_rounds !== 3) process.exit(1);
+if (f.fork_args.guided_ratio !== 0.25 || f.fork_args.branches[0].kind !== "random") process.exit(2);
+if (f.recorded_select.description !== "winner=fork-2 kind=random beat=true") process.exit(3);
+if (!f.advisor_hints || "simplify_recommended" in f.fork_args.branches[0]) process.exit(4);
+' "$W14_FP" && pass "29a: fork-prep --record-select writes canonical 10-cell TSV, snaps adaptive R=0.25 (alpha=1), keeps random first and advisor_hints outside branches[]" || fail "29a failed ($W14_FP)"
+
+(cd "$R_W14" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-w14/rsi-manifest.json --skip-holdout >/dev/null)
+set +e
+(cd "$R_W14" && node "$RSI_GATE" fork-prep --manifest autoresearch/rsi-w14/rsi-manifest.json >/dev/null 2>&1)
+CLOSED_RC=$?
+set -e
+[[ "$CLOSED_RC" -eq 3 ]] && pass "29b: fork-prep refuses closed RSI runs with exit 3" || fail "29b failed (rc=$CLOSED_RC)"
+
+# ============================================================================
+# 30. W2-2 Pre-Stage-4 base_sha, --axis, and pre-consolidation contrast_candidates
+# ============================================================================
+R_W22="$TMP_ROOT/repo_w22"
+init_test_repo "$R_W22"
+mkdir -p "$R_W22/src" "$R_W22/eval"
+printf '{"score":0.50}\n' > "$R_W22/src/mod.json"
+cp "$R_W13/eval/verify_w13.mjs" "$R_W22/eval/verify_w22.mjs"
+(cd "$R_W22" && git add -A && git commit -qm "w22 init")
+(cd "$R_W22" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w22 --goal "w22" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify_w22.mjs" --no-fork >/dev/null)
+BASE_W22=$(cd "$R_W22" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w22/rsi-manifest.json --baseline | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.commit.slice(0,12))')
+printf '{"score":0.40}\n' > "$R_W22/src/mod.json"
+(cd "$R_W22" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w22/rsi-manifest.json --iteration 1 --axis feat --problem-name "Feat ax" --description "bad feat" >/dev/null)
+printf '{"score":0.70}\n' > "$R_W22/src/mod.json"
+(cd "$R_W22" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w22/rsi-manifest.json --iteration 2 --axis feat --problem-name "Feat ax" --description "good feat" >/dev/null)
+CP_W22=$(cd "$R_W22" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-w22/rsi-manifest.json)
+FIN_W22=$(cd "$R_W22" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-w22/rsi-manifest.json --skip-holdout)
+node -e '
+const base12 = process.argv[1];
+const cp = JSON.parse(process.argv[2]);
+const fin = JSON.parse(process.argv[3]);
+const pairs = fin.distillation_hint?.contrast_candidates || [];
+if (pairs.length !== 1 || pairs[0].base_sha !== base12 || pairs[0].axis !== "feat" || pairs[0].match_basis !== "same_base_and_axis") process.exit(1);
+if (!cp.contrast_excerpt || !cp.contrast_excerpt.includes("feat")) process.exit(2);
+' "$BASE_W22" "$CP_W22" "$FIN_W22" \
+  && pass "30a: W2-2 records pre-Stage-4 base_sha + --axis and emits same_base_and_axis contrast_candidates + critic contrast_excerpt" \
+  || fail "30a failed ($FIN_W22)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

@@ -40,7 +40,9 @@ const CONTROL_PLANE_FILES = new Set([
   'last_rejected_items.json',
   'regret-digest.json',
   'regret-streaks.json',
-  'eval-amendments.json'
+  'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -59,7 +61,9 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'last_rejected_items.json',
   'regret-digest.json',
   'regret-streaks.json',
-  'eval-amendments.json'
+  'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json'
 ]);
 const SHELL_TOOLS = new Set(['exec']);
 const READ_TOOLS = new Set(['read', 'notebook_read', 'grep', 'glob', 'find_file_by_name']);
@@ -1207,6 +1211,8 @@ function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
   const targetsSensitive =
     /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
     (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+    (/\blearnings\.mjs\b/.test(code) && (/\bfeedback\b/.test(code) || (/\bconsolidate\b/.test(code) && /--apply\b/.test(code)))) ||
+    /LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code) ||
     Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
     (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
   if ((execOrDynImport || writeIntent) && targetsSensitive) {
@@ -1396,9 +1402,15 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
     (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+  const isUtilitySidecar = utilityRoots.some((rootDir) => {
+    const r = toPosix(path.relative(rootDir, absTarget));
+    return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);
+  });
+  const isUtilitySidecarJson = utilityRoots.some((rootDir) => toPosix(path.relative(rootDir, absTarget)) === 'autoresearch/LEARNINGS.utility.json');
 
   if (READ_TOOLS.has(toolName)) {
-    if (isRunSim || isPersistentSim || isHoldoutLedger) {
+    if (isRunSim || isPersistentSim || isHoldoutLedger || isUtilitySidecarJson) {
       return { action: 'pass' };
     }
     if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
@@ -1444,6 +1456,12 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     return {
       action: 'block',
       reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs holdout' / 'finalize' and cannot be hand-edited during an active RSI run. Set AR_DISABLE_EVAL_GUARD=1 to override.`
+    };
+  }
+  if (isUtilitySidecar) {
+    return {
+      action: 'block',
+      reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'learnings.mjs feedback' / 'consolidate --apply' and cannot be hand-edited during an active RSI run.`
     };
   }
   if (
@@ -1869,6 +1887,18 @@ function evaluateDevinShell(activeDir, cwd, command, aliasDepth = 0) {
     const args = words.slice(1);
     if (hasPrivilegedRsiSubcommand(simplePositionalArgs(args))) {
       return "Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.";
+    }
+    if (
+      (exe === 'node' || exe === 'bun' || exe === 'deno' || args.some((a) => String(a || '').includes('learnings.mjs'))) &&
+      args.some((a) => String(a || '').includes('learnings.mjs'))
+    ) {
+      const joined = args.map((a) => String(a || ''));
+      const lmIdx = joined.findIndex((a) => a.includes('learnings.mjs'));
+      const sub = lmIdx >= 0 ? joined[lmIdx + 1] : '';
+      const hasApply = joined.slice(lmIdx + 1).some((t) => t === '--apply' || t === '--apply=true' || t === '--apply=1');
+      if (sub === 'feedback' || (sub === 'consolidate' && hasApply)) {
+        return "Autoresearch eval-guard: 'learnings.mjs feedback' and 'consolidate --apply' are blocked inside Devin exec; run out-of-band as the operator.";
+      }
     }
     if (WRITE_EXES.has(exe)) {
       const optsWithVal = exe === 'truncate' ? new Set(['-s', '--size', '-r', '--reference']) : new Set();

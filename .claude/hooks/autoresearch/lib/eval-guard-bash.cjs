@@ -862,7 +862,8 @@ const CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
     'force', 'force-eval', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim',
-    'record-round', 'shared-resource', 'all', 'all-superseded', 'force-order',
+    'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
+    'all', 'all-superseded', 'force-primary-only', 'force-order',
     'bootstrap-ci', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
@@ -1263,6 +1264,13 @@ function createBashEvaluator(deps) {
         }
       }
       if (manifest) {
+        if (/LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code)) {
+          return {
+            decision: 'deny',
+            category: 'control-plane-guard',
+            reason: 'Autoresearch RSI control-plane guard: inline script modifies protected LEARNINGS.utility.json sidecar.',
+          };
+        }
         for (const cpName of CONTROL_PLANE_FILES) {
           if (code.includes(cpName)) {
             return {
@@ -1291,6 +1299,8 @@ function createBashEvaluator(deps) {
       const targetsControlOrCli =
         /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
         (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+        (/\blearnings\.mjs\b/.test(code) && (/\bfeedback\b/.test(code) || (/\bconsolidate\b/.test(code) && /--apply\b/.test(code)))) ||
+        /LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code) ||
         Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
         (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
       if (targetsControlOrCli) {
@@ -1394,6 +1404,8 @@ function createBashEvaluator(deps) {
         if (cliName === 'rsi-gate.mjs') {
           if (flagName === 'out' || flagName === 'sync-to') {
             results.push(checkBashWrite(activeDir, cwd, val));
+          } else if (flagName === 'diagnostics' || flagName === 'record-select') {
+            results.push(checkBashRead(activeDir, cwd, val));
           } else if (flagName === 'holdout-cmd' && val) {
             if (
               subcommand === 'finalize' &&
@@ -1420,9 +1432,32 @@ function createBashEvaluator(deps) {
     }
 
     if (cliName === 'learnings.mjs') {
+      let hasApplyFlag = false;
+      for (let j = 0; j < cliArgs.length; j += 1) {
+        const tok = cliArgs[j];
+        if (tok === '--') break;
+        if (tok === '--events-json' && j + 1 < cliArgs.length) {
+          results.push(checkBashRead(activeDir, cwd, cliArgs[j + 1]));
+          j += 1;
+        } else if (tok.startsWith('--events-json=')) {
+          results.push(checkBashRead(activeDir, cwd, tok.slice('--events-json='.length)));
+        } else if (tok === '--apply') {
+          hasApplyFlag = true;
+        } else if (tok.startsWith('--apply=')) {
+          const av = tok.slice('--apply='.length);
+          hasApplyFlag = av === 'true' || av === '1';
+        }
+      }
       const targetPos = subcommand ? positional.slice(1) : positional;
       for (const p of targetPos) {
         results.push(checkBashRead(activeDir, cwd, p));
+      }
+      if (subcommand === 'feedback' || (subcommand === 'consolidate' && hasApplyFlag)) {
+        results.push({
+          decision: 'ask',
+          category: 'privileged-learnings-mutation',
+          reason: "Autoresearch eval-guard: 'learnings.mjs feedback' / 'consolidate --apply' mutates LEARNINGS utility/content state and requires operator confirmation.",
+        });
       }
     }
 

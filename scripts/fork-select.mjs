@@ -4,16 +4,125 @@
 // for autoresearch Fork-and-Flush and algorithm experiments.
 //
 // Usage:
-//   node scripts/fork-select.mjs plan-branches [--iterations N] [--forks K] [--guided R] [--shared-resource]
+//   node scripts/fork-select.mjs plan-branches [--iterations N] [--forks K] [--guided R] [--guided-history <tsv>] [--alpha A] [--shared-resource]
 //   node scripts/fork-select.mjs select <results.json> --incumbent <num> [--direction higher_is_better|lower_is_better]
 //   node scripts/fork-select.mjs confirm-seeds <seeds.json> --incumbent <num> [--direction higher_is_better|lower_is_better] [--min-delta D]
 
 import fs from 'node:fs';
+import path from 'node:path';
+
+const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
+const REPAIR_PATCH_REL_RE = /(?:^|\/)repairs\/.*\.patch$/i;
+const FORK_SELECT_DESC_RE = /^winner=([^\s]+)\s+kind=(guided|random|unknown|none)\s+beat=(true|false)(?:\s|$)/;
+const GUIDED_HISTORY_MAX_BYTES = 2 * 1024 * 1024;
+
+function toPosix(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function isProtectedHistoryPath(rawPath) {
+  const cwdReal = realpathSafe(process.cwd());
+  const abs = realpathSafe(path.resolve(cwdReal, rawPath));
+  const rel = toPosix(path.relative(cwdReal, abs));
+  const checkTarget = (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel))
+    ? toPosix(path.basename(abs))
+    : rel;
+  if (REPAIR_PATCH_REL_RE.test(checkTarget)) return true;
+  if (DEFAULT_PROTECTED_RE.test(checkTarget)) return true;
+  const extraRaw = String(process.env.AR_PROTECTED_PATTERNS || '').trim();
+  if (extraRaw) {
+    for (const pat of extraRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const esc = pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
+      if (new RegExp(`^${esc}$`, 'i').test(checkTarget) || checkTarget.includes(pat)) return true;
+    }
+  }
+  return false;
+}
+
+function parseForkSelectHistory(tsvPath) {
+  const abs = realpathSafe(path.resolve(tsvPath));
+  let stat;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    throw new Error(`Missing --guided-history file: ${tsvPath}`);
+  }
+  if (!stat.isFile()) throw new Error(`--guided-history must be a regular file: ${tsvPath}`);
+  if (stat.size > GUIDED_HISTORY_MAX_BYTES) {
+    throw new Error(`--guided-history exceeds ${GUIDED_HISTORY_MAX_BYTES} bytes: ${tsvPath}`);
+  }
+  if (isProtectedHistoryPath(tsvPath)) {
+    throw new Error(`--guided-history matches protected/repair path pattern: ${tsvPath}`);
+  }
+  const text = fs.readFileSync(abs, 'utf8');
+  const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.startsWith('#'));
+  let winsGuided = 0;
+  let winsRandom = 0;
+  let unknownKindRows = 0;
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split('\t');
+    if (cols.length < 10) continue;
+    if (String(cols[8] || '').trim() !== 'fork-select') continue;
+    const desc = String(cols[9] || '').trim();
+    const m = desc.match(FORK_SELECT_DESC_RE);
+    if (!m) {
+      unknownKindRows += 1;
+      continue;
+    }
+    const kind = m[2];
+    const beat = m[3] === 'true';
+    if (kind === 'unknown' || kind === 'none') {
+      unknownKindRows += 1;
+      continue;
+    }
+    if (beat) {
+      if (kind === 'guided') winsGuided += 1;
+      else if (kind === 'random') winsRandom += 1;
+    }
+  }
+  return { wins_guided: winsGuided, wins_random: winsRandom, unknown_kind_rows: unknownKindRows };
+}
+
+function computeAdaptiveGuidedRatio(stats, { defaultR = 0.5, minR = 0.25, maxR = 0.75, alpha = 1 } = {}) {
+  const wg = Number(stats?.wins_guided || 0);
+  const wr = Number(stats?.wins_random || 0);
+  const denom = wg + wr + 2 * alpha;
+  if (!(denom > 0)) {
+    return {
+      guided_ratio: defaultR,
+      raw_ratio: defaultR,
+      wins_guided: wg,
+      wins_random: wr,
+      unknown_kind_rows: Number(stats?.unknown_kind_rows || 0),
+      alpha,
+      source: 'default',
+    };
+  }
+  const rawRatio = (wg + alpha) / denom;
+  const snapped = rawRatio <= 0.375 ? minR : (rawRatio >= 0.625 ? maxR : 0.5);
+  return {
+    guided_ratio: snapped,
+    raw_ratio: Number(rawRatio.toFixed(6)),
+    wins_guided: wg,
+    wins_random: wr,
+    unknown_kind_rows: Number(stats?.unknown_kind_rows || 0),
+    alpha,
+    source: 'adaptive',
+  };
+}
 
 function usage() {
   console.error(
     'Usage:\n' +
-    '  fork-select.mjs plan-branches [--iterations N] [--forks K] [--guided R] [--shared-resource]\n' +
+    '  fork-select.mjs plan-branches [--iterations N] [--forks K] [--guided R] [--guided-history <tsv>] [--alpha A] [--shared-resource]\n' +
     '  fork-select.mjs select <results.json> --incumbent <num> [--direction higher_is_better|lower_is_better]\n' +
     '  fork-select.mjs confirm-seeds <seeds.json> --incumbent <num> [--direction higher_is_better|lower_is_better] [--min-delta D]'
   );
@@ -82,12 +191,25 @@ function planBranches(flags) {
     k = 2;
   }
 
-  const guidedRatio = flags.guided !== undefined ? Number(flags.guided) : 0.5;
-  if (!Number.isFinite(guidedRatio) || guidedRatio < 0 || guidedRatio > 1) {
-    throw new Error(`Invalid --guided: ${flags.guided}`);
+  const alpha = flags.alpha !== undefined ? Number(flags.alpha) : 1;
+  if (!Number.isFinite(alpha) || alpha < 0) {
+    throw new Error(`Invalid --alpha: ${flags.alpha}`);
   }
 
-  const guidedCount = Math.floor(k * guidedRatio);
+  let guidedRatio = 0.5;
+  let adaptiveMeta = null;
+  if (flags.guided !== undefined) {
+    guidedRatio = Number(flags.guided);
+    if (!Number.isFinite(guidedRatio) || guidedRatio < 0 || guidedRatio > 1) {
+      throw new Error(`Invalid --guided: ${flags.guided}`);
+    }
+  } else if (flags['guided-history'] !== undefined) {
+    const histStats = parseForkSelectHistory(String(flags['guided-history']));
+    adaptiveMeta = computeAdaptiveGuidedRatio(histStats, { defaultR: 0.5, minR: 0.25, maxR: 0.75, alpha });
+    guidedRatio = adaptiveMeta.guided_ratio;
+  }
+
+  const guidedCount = k >= 2 ? Math.min(k - 1, Math.floor(k * guidedRatio)) : 0;
   const randomCount = k - guidedCount;
   const branches = [];
   for (let i = 0; i < randomCount; i++) {
@@ -105,6 +227,7 @@ function planBranches(flags) {
     guided_ratio: guidedRatio,
     guided_count: guidedCount,
     random_count: randomCount,
+    ...(adaptiveMeta ? { adaptive_guided: adaptiveMeta } : {}),
     shared_resource: sharedResource,
     execution_mode: sharedResource ? 'pipeline' : 'parallel',
     branches

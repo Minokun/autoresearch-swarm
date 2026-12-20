@@ -1,0 +1,42 @@
+{
+  "fixture": "sim-distill-replay",
+  "version": "1.0.0",
+  "description": "CLI-grounded SIM distillation and consolidation replay via rsi-gate.mjs finalize (verifying solvedProblemIds exclusion on discard->discard->keep, soft-hurt-fail and verified-no-change handling, Carry-SIM provenance, and >60 attempts consolidation).",
+  "run_dir": "autoresearch/rsi-replay-distill",
+  "module": "src",
+  "reference_rule": "autoresearch/reason-261219-1825/summary.md:23",
+  "problems": [
+    {
+      "id": "P1",
+      "name": "Solved after discards",
+      "attempts": [
+        { "round": 1, "status": "discard", "accepted": false, "delta": -0.02, "what": "naive tweak 1", "timestamp": "2026-12-19T10:01:00Z" },
+        { "round": 2, "status": "discard", "accepted": false, "delta": -0.01, "what": "naive tweak 2", "timestamp": "2026-12-19T10:02:00Z" },
+        { "round": 3, "status": "keep", "accepted": true, "delta": 0.14, "what": "root-cause fix", "timestamp": "2026-12-19T10:03:00Z" }
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "Repeated dead end",
+      "attempts": [
+        { "round": 4, "status": "soft-hurt-fail", "accepted": false, "delta": 0.01, "what": "regressing threshold 1", "timestamp": "2026-12-19T10:04:00Z" },
+        { "round": 5, "status": "discard", "accepted": false, "delta": -0.03, "what": "regressing threshold 2", "timestamp": "2026-12-19T10:05:00Z" }
+      ]
+    },
+    {
+      "id": "P3",
+      "name": "Verified no-change probe",
+      "attempts": [
+        { "round": 6, "status": "verified-no-change", "accepted": false, "delta": 0.0, "what": "no-op flag check", "timestamp": "2026-12-19T10:06:00Z" }
+      ]
+    }
+  ],
+  "consolidation_attempt_count": 64,
+  "batch2_hooks": {
+    "w2_2_enabled": true,
+    "enabled_checks": [
+      "same_base_and_axis_contrast_pairs",
+      "js_python_contrast_excerpt_parity"
+    ]
+  }
+}

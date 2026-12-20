@@ -1393,8 +1393,11 @@ const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 const bashGroup = (h.hooks.PreToolUse || []).find(g => g.matcher === "Bash");
 const ok = Boolean(bashGroup && (bashGroup.hooks || []).some(hk => String(hk.command || "").includes("eval-guard.cjs")));
 process.exit(ok ? 0 : 1);
-' "$HOOKS_DIR/hooks.json" && cmp -s "$HOOKS_DIR/lib/eval-guard-bash.cjs" "$REPO_ROOT/antigravity-plugin/hooks/lib/eval-guard-bash.cjs"; then
-  printf '  PASS: %s\n' "hooks.json wires eval-guard.cjs under Bash and eval-guard-bash.cjs matches Antigravity"
+' "$HOOKS_DIR/hooks.json" \
+  && cmp -s "$HOOKS_DIR/lib/eval-guard-bash.cjs" "$REPO_ROOT/claude-plugin/hooks/lib/eval-guard-bash.cjs" \
+  && cmp -s "$HOOKS_DIR/lib/eval-guard-bash.cjs" "$REPO_ROOT/antigravity-plugin/hooks/lib/eval-guard-bash.cjs" \
+  && cmp -s "$HOOKS_DIR/lib/eval-guard-bash.cjs" "$REPO_ROOT/plugins/autoresearch/hooks/lib/eval-guard-bash.cjs"; then
+  printf '  PASS: %s\n' "hooks.json wires eval-guard.cjs under Bash and eval-guard-bash.cjs matches claude-plugin, Antigravity, and Codex"
   PASS=$((PASS + 1))
 else
   printf '  FAIL: %s\n' "hooks.json Bash wiring or eval-guard-bash.cjs parity failed"
@@ -1671,6 +1674,72 @@ for p02_fb in \
   fi
 done
 rm -rf "$NOMAN_WS"
+
+# W1-2: write-deny on guard-margins.jsonl and guard-margin-drift.json
+for gm_file in guard-margins.jsonl guard-margin-drift.json; do
+  TOTAL=$((TOTAL + 1))
+  GM_OUT=$(echo "{\"tool_name\":\"Write\",\"cwd\":\"$BASH_WS\",\"tool_input\":{\"file_path\":\"$BASH_WS/autoresearch/rsi-bash/$gm_file\",\"content\":\"{}\"}}" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  if printf '%s' "$GM_OUT" | grep -q '"deny"'; then
+    printf '  PASS: %s\n' "eval-guard denies Write to $gm_file"
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s\n' "eval-guard did not deny Write to $gm_file ($GM_OUT)"
+    FAIL=$((FAIL + 1))
+  fi
+done
+
+# W2-1: LEARNINGS.utility.json & .tmp.* write-deny, read-allow, feedback/consolidate --apply gating, --diagnostics/--record-select/--events-json holdout read-deny
+for util_case in \
+  "Write|autoresearch/LEARNINGS.utility.json|deny" \
+  "Write|autoresearch/LEARNINGS.utility.json.tmp.999.abc|deny" \
+  "Read|autoresearch/LEARNINGS.utility.json|allow"; do
+  IFS='|' read -r tname tpath texpect <<< "$util_case"
+  TOTAL=$((TOTAL + 1))
+  U_OUT=$(echo "{\"tool_name\":\"$tname\",\"cwd\":\"$BASH_WS\",\"tool_input\":{\"file_path\":\"$BASH_WS/$tpath\",\"content\":\"{}\"}}" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  if [[ "$texpect" == "allow" ]]; then
+    if ! printf '%s' "$U_OUT" | grep -q '"deny"\|"ask"'; then
+      printf '  PASS: %s\n' "eval-guard allows $tname on $tpath"
+      PASS=$((PASS + 1))
+    else
+      printf '  FAIL: %s\n' "eval-guard unexpectedly blocked $tname on $tpath ($U_OUT)"
+      FAIL=$((FAIL + 1))
+    fi
+  elif printf '%s' "$U_OUT" | grep -q "\"$texpect\""; then
+    printf '  PASS: %s\n' "eval-guard returns $texpect for $tname on $tpath"
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s\n' "eval-guard expected $texpect for $tname on $tpath ($U_OUT)"
+    FAIL=$((FAIL + 1))
+  fi
+done
+
+for cmd_case in \
+  "node \"$REPO_ROOT/scripts/learnings.mjs\" feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1|ask" \
+  "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply|ask" \
+  "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=true|ask" \
+  "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=false|allow" \
+  "node \"$REPO_ROOT/scripts/learnings.mjs\" feedback autoresearch/LEARNINGS.md --events-json holdout/sealed.json|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" stepping-stone add --manifest autoresearch/rsi-bash/rsi-manifest.json --diagnostics holdout/sealed.json --sha abc --metric 1 --orthogonal-metric r=1:higher_is_better --axis a --summary s --guard-passed true|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" fork-prep --manifest autoresearch/rsi-bash/rsi-manifest.json --record-select holdout/sealed.json|deny"; do
+  IFS='|' read -r cmdstr cexpect <<< "$cmd_case"
+  TOTAL=$((TOTAL + 1))
+  C_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$BASH_WS" "$cmdstr" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  if [[ "$cexpect" == "allow" ]]; then
+    if ! printf '%s' "$C_OUT" | grep -q '"deny"\|"ask"'; then
+      printf '  PASS: %s\n' "eval-guard allows bash: $cmdstr"
+      PASS=$((PASS + 1))
+    else
+      printf '  FAIL: %s\n' "eval-guard unexpectedly blocked bash: $cmdstr ($C_OUT)"
+      FAIL=$((FAIL + 1))
+    fi
+  elif printf '%s' "$C_OUT" | grep -q "\"$cexpect\""; then
+    printf '  PASS: %s\n' "eval-guard returns $cexpect for bash: $cmdstr"
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s\n' "eval-guard expected $cexpect for bash: $cmdstr ($C_OUT)"
+    FAIL=$((FAIL + 1))
+  fi
+done
 
 rm -rf "$BASH_WS"
 

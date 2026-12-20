@@ -25,10 +25,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Record exact verification context
         run: |
-          printf 'os=%s\nhost=%s\nrevision=%s\nref=%s\n' \
-            "$RUNNER_OS" "$RUNNER_NAME" "$GITHUB_SHA" "$GITHUB_REF"
+          PYTHON_BIN=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              PYTHON_BIN="$cand"
+              break
+            fi
+          done
+          [[ -n "$PYTHON_BIN" ]] || { echo "python3/python unavailable" >&2; exit 1; }
+          printf 'os=%s\nhost=%s\nrevision=%s\nref=%s\npython=%s\n' \
+            "$RUNNER_OS" "$RUNNER_NAME" "$GITHUB_SHA" "$GITHUB_REF" "$("$PYTHON_BIN" --version 2>&1)"
           printf 'installed_root=disposable roots created by tests/test-orchestrator.sh\n'
       - name: Verify generated distributions
         run: |
@@ -49,3 +60,23 @@ jobs:
         run: bash tests/test-maintenance.sh
       - name: Verify per-tool installs
         run: bash tests/test-install.sh
+      - name: Verify Antigravity plugin
+        run: bash tests/test-antigravity.sh
+      - name: Verify assert-eval runner
+        run: bash tests/test-assert-eval.sh
+      - name: Verify Claude swarm plugin
+        run: bash tests/test-claude-swarm.sh
+      - name: Verify Codex plugin
+        run: bash tests/test-codex.sh
+      - name: Verify Devin plugin
+        run: bash tests/test-devin.sh
+      - name: Verify DSH plugin
+        run: bash tests/test-dsh.sh
+      - name: Verify eval auditor
+        run: bash tests/test-eval-auditor.sh
+      - name: Verify learnings metabolism
+        run: bash tests/test-learnings.sh
+      - name: Verify RSI control plane
+        run: bash tests/test-rsi.sh
+      - name: Verify swarm control plane
+        run: bash tests/test-swarm-ctl.sh

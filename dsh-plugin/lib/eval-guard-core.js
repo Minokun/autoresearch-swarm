@@ -29,6 +29,8 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'regret-digest.json',
   'regret-streaks.json',
   'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json',
 ]);
 
 const CONTROL_PLANE_FILES = new Set([
@@ -50,6 +52,8 @@ const CONTROL_PLANE_FILES = new Set([
   'regret-digest.json',
   'regret-streaks.json',
   'eval-amendments.json',
+  'guard-margins.jsonl',
+  'guard-margin-drift.json',
 ]);
 
 const READ_TOOLS = new Set(['read', 'read_image', 'glob', 'grep']);
@@ -1299,9 +1303,15 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
     (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+  const isUtilitySidecar = utilityRoots.some((rootDir) => {
+    const r = toPosix(path.relative(rootDir, absTarget));
+    return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);
+  });
+  const isUtilitySidecarJson = utilityRoots.some((rootDir) => toPosix(path.relative(rootDir, absTarget)) === 'autoresearch/LEARNINGS.utility.json');
 
   if (mode === 'read') {
-    if (isRunSim || isPersistentSim || isHoldoutLedger) {
+    if (isRunSim || isPersistentSim || isHoldoutLedger || isUtilitySidecarJson) {
       return { decision: 'allow' };
     }
     if (runDirRel && relTarget.startsWith(runDirRel + '/') && isRepairPatchRel(relTarget.slice(runDirRel.length + 1))) {
@@ -1350,6 +1360,12 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     return {
       decision: 'deny',
       reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'rsi-gate.mjs holdout' / 'finalize' and cannot be hand-edited during an active RSI run.`,
+    };
+  }
+  if (isUtilitySidecar) {
+    return {
+      decision: 'deny',
+      reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by 'learnings.mjs feedback' / 'consolidate --apply' and cannot be hand-edited during an active RSI run.`,
     };
   }
   if (
@@ -1982,6 +1998,12 @@ function checkInlineScript(activeDir, cwd, code, inlineOpts) {
       }
     }
     if (manifest) {
+      if (/LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code)) {
+        return {
+          decision: 'deny',
+          reason: 'Autoresearch RSI control-plane guard: inline script modifies protected LEARNINGS.utility.json sidecar.',
+        };
+      }
       for (const cpName of CONTROL_PLANE_FILES) {
         if (code.includes(cpName)) {
           return {
@@ -2008,6 +2030,8 @@ function checkInlineScript(activeDir, cwd, code, inlineOpts) {
     const targetsControlOrCli =
       /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
       (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
+      (/\blearnings\.mjs\b/.test(code) && (/\bfeedback\b/.test(code) || (/\bconsolidate\b/.test(code) && /--apply\b/.test(code)))) ||
+      /LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code) ||
       Array.from(CONTROL_PLANE_FILES).some((cpName) => code.includes(cpName)) ||
       (manifest && Object.keys(manifest.protected_hashes || {}).some((p) => code.includes(p)));
     if (targetsControlOrCli) {
@@ -2328,6 +2352,20 @@ function evaluateBashCommand(activeDir, cwd, command, aliasDepth = 0) {
         decision: 'ask',
         reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
       });
+    }
+    if (args.some((a) => String(a || '').includes('learnings.mjs'))) {
+      const lmIdx = args.findIndex((a) => String(a || '').includes('learnings.mjs'));
+      const sub = lmIdx >= 0 ? String(args[lmIdx + 1] || '') : '';
+      const hasApply = args.slice(lmIdx + 1).some((t) => {
+        const s = String(t || '');
+        return s === '--apply' || s === '--apply=true' || s === '--apply=1';
+      });
+      if (sub === 'feedback' || (sub === 'consolidate' && hasApply)) {
+        results.push({
+          decision: 'ask',
+          reason: "Autoresearch eval-guard: 'learnings.mjs feedback' / 'consolidate --apply' mutates LEARNINGS utility/content state and requires operator confirmation.",
+        });
+      }
     }
 
     if (

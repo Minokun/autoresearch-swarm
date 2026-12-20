@@ -1,0 +1,42 @@
+{
+  "fixture": "local-optimum-escape",
+  "version": "1.0.0",
+  "description": "CLI-grounded 20-iteration two-basin landscape exercising wired fork-select.mjs --guided-history/--alpha, rsi-gate.mjs init --max-fork-rounds, and stepping-stone --max-capacity/--niche-mode pareto.",
+  "total_iterations": 20,
+  "fork_rounds_grid": [2, 3],
+  "alpha_grid": [1, 4],
+  "history_tsv_rows": [
+    "0\t2026-12-20T00:00:00Z\taaaaaaaaaaaa\t0.50\t0\t-\tpass\t-\tbaseline\tinit",
+    "5\t2026-12-20T00:05:00Z\tbbbbbbbbbbbb\t0.62\t0.12\t-\t-\t-\tfork-select\twinner=fork-1 kind=random beat=true",
+    "10\t2026-12-20T00:10:00Z\tcccccccccccc\t0.70\t0.08\t-\t-\t-\tfork-select\twinner=fork-2 kind=random beat=true"
+  ],
+  "stones": [
+    {
+      "sha": "111111111111",
+      "axis": "feat",
+      "metric": 0.62,
+      "orth": "recall=0.80:higher_is_better",
+      "files": ["src/a.js"],
+      "summary": "basin-a-1",
+      "buckets": [{ "bucket": "b_low_light", "share": 0.8 }, { "bucket": "b_glare", "share": 0.2 }]
+    },
+    {
+      "sha": "222222222222",
+      "axis": "feat",
+      "metric": 0.65,
+      "orth": "recall=0.75:higher_is_better",
+      "files": ["src/b.js"],
+      "summary": "basin-b-pareto",
+      "buckets": [{ "bucket": "b_occluded", "share": 0.9 }, { "bucket": "b_glare", "share": 0.1 }]
+    },
+    {
+      "sha": "333333333333",
+      "axis": "policy",
+      "metric": 0.63,
+      "orth": "recall=0.78:higher_is_better",
+      "files": ["src/c.js"],
+      "summary": "basin-c-alt",
+      "buckets": [{ "bucket": "b_glare", "share": 0.85 }, { "bucket": "b_blur", "share": 0.15 }]
+    }
+  ]
+}
