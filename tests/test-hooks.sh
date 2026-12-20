@@ -1720,7 +1720,9 @@ for cmd_case in \
   "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=false|allow" \
   "node \"$REPO_ROOT/scripts/learnings.mjs\" feedback autoresearch/LEARNINGS.md --events-json holdout/sealed.json|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" stepping-stone add --manifest autoresearch/rsi-bash/rsi-manifest.json --diagnostics holdout/sealed.json --sha abc --metric 1 --orthogonal-metric r=1:higher_is_better --axis a --summary s --guard-passed true|deny" \
-  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" fork-prep --manifest autoresearch/rsi-bash/rsi-manifest.json --record-select holdout/sealed.json|deny"; do
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" fork-prep --manifest autoresearch/rsi-bash/rsi-manifest.json --record-select holdout/sealed.json|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-bash/rsi-manifest.json --ack-degraded-holdout --skip-holdout|allow" \
+  "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/sealed.json|deny"; do
   IFS='|' read -r cmdstr cexpect <<< "$cmd_case"
   TOTAL=$((TOTAL + 1))
   C_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$BASH_WS" "$cmdstr" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
@@ -1740,6 +1742,25 @@ for cmd_case in \
     FAIL=$((FAIL + 1))
   fi
 done
+
+# SF-5: linked worktree with null origin_repo_root still denies writes to <origin>/autoresearch/holdout-ledger.json
+SF5_ORIG=$(mktemp -d)
+mkdir -p "$SF5_ORIG/autoresearch"
+(cd "$SF5_ORIG" && git init -b main -q && git config user.name test && git config user.email t@t && printf 'x\n' > a.txt && git add a.txt && git commit -qm init && git worktree add -q -b wt-sf5 "$SF5_ORIG/.wt-sf5" HEAD)
+mkdir -p "$SF5_ORIG/.wt-sf5/autoresearch/rsi-sf5"
+printf '2026-12-20T00:00:00Z\n' > "$SF5_ORIG/.wt-sf5/autoresearch/rsi-sf5/.ar-active"
+printf '{"repo_root":"%s","origin_repo_root":null,"run_dir":"autoresearch/rsi-sf5","status":"active","scope":["src/**"]}\n' "$SF5_ORIG/.wt-sf5" > "$SF5_ORIG/.wt-sf5/autoresearch/rsi-sf5/rsi-manifest.json"
+TOTAL=$((TOTAL + 1))
+SF5_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[2]+"/autoresearch/holdout-ledger.json",content:"{}"}}))' "$SF5_ORIG/.wt-sf5" "$SF5_ORIG" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+if [[ "$SF5_OUT" == *'"deny"'* ]]; then
+  printf '  PASS: %s\n' "SF-5: linked worktree with null origin_repo_root denies write to origin holdout-ledger.json"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "SF-5: linked worktree with null origin_repo_root denies write to origin holdout-ledger.json" "$SF5_OUT"
+  FAIL=$((FAIL + 1))
+fi
+(cd "$SF5_ORIG" && git worktree remove -f "$SF5_ORIG/.wt-sf5" >/dev/null 2>&1 || true)
+rm -rf "$SF5_ORIG"
 
 rm -rf "$BASH_WS"
 

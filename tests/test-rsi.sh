@@ -4184,5 +4184,50 @@ if (!cp.contrast_excerpt || !cp.contrast_excerpt.includes("feat")) process.exit(
   && pass "30a: W2-2 records pre-Stage-4 base_sha + --axis and emits same_base_and_axis contrast_candidates + critic contrast_excerpt" \
   || fail "30a failed ($FIN_W22)"
 
+# 31) Side Findings regressions: SF-1 corrupt .worktree-runs.json preserved, SF-6 corrupt critic-report.json fail-closed, SF-7 numeric holdout regression when baselineHoldout.ok=false
+R_SF=$(mktemp -d)
+mkdir -p "$R_SF/src" "$R_SF/eval" "$R_SF/autoresearch"
+printf '{"score":0.50}\n' > "$R_SF/src/mod.json"
+printf 'import fs from "node:fs"; const d=JSON.parse(fs.readFileSync("src/mod.json","utf8")); console.log(JSON.stringify({metric:d.score,guard_passed:true}));\n' > "$R_SF/eval/verify.mjs"
+printf 'import fs from "node:fs"; const d=JSON.parse(fs.readFileSync("src/mod.json","utf8")); if (d.score < 0.6) { console.log(JSON.stringify({metric:0.80,guard_passed:false})); process.exit(1); } console.log(JSON.stringify({metric:0.40,guard_passed:true}));\n' > "$R_SF/eval/holdout_sf7.mjs"
+(cd "$R_SF" && git init -b main -q && git config user.name test && git config user.email t@t && git add -A && git commit -qm init)
+# SF-6: corrupt critic-report.json blocks finalize publish (even with --force) and standalone sim publish
+(cd "$R_SF" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sf6 --goal "sf6" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --no-fork >/dev/null)
+(cd "$R_SF" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sf6/rsi-manifest.json --baseline >/dev/null)
+printf '{corrupt-json' > "$R_SF/autoresearch/rsi-sf6/critic-report.json"
+FIN_SF6=$(cd "$R_SF" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-sf6/rsi-manifest.json --skip-holdout --publish-sim --force)
+PUB_SF6=$(cd "$R_SF" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-sf6/rsi-manifest.json 2>&1 || true)
+node -e '
+const fin = JSON.parse(process.argv[1]);
+const pubOut = process.argv[2];
+if (!fin.ok || fin.sim_published || fin.sim_publish_blocked_reason !== "corrupt-critic-report" || fin.distillation_hint?.validated_suppressed_reason !== "corrupt-critic-report") process.exit(1);
+if (!pubOut.includes("critic-report.json is corrupt or unreadable")) process.exit(2);
+' "$FIN_SF6" "$PUB_SF6" \
+  && pass "31a: SF-6 corrupt critic-report.json fails closed in finalize (even --force) and sim publish" \
+  || fail "31a failed ($FIN_SF6 | $PUB_SF6)"
+
+# SF-7: numeric holdout regression detected even when baselineHoldout.ok is false
+(cd "$R_SF" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sf7 --goal "sf7" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --holdout-cmd "node eval/holdout_sf7.mjs" --no-fork >/dev/null)
+(cd "$R_SF" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sf7/rsi-manifest.json --baseline >/dev/null)
+printf '{"score":0.70}\n' > "$R_SF/src/mod.json"
+(cd "$R_SF" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-sf7/rsi-manifest.json --iteration 1 --problem-name "Sf7" --description "sf7" >/dev/null)
+FIN_SF7=$(cd "$R_SF" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-sf7/rsi-manifest.json --holdout-id sf7-h)
+node -e '
+const fin = JSON.parse(process.argv[1]);
+if (fin.holdout_result?.baseline?.ok !== false || fin.holdout_result?.regression !== true || fin.sim_publish_blocked_reason !== "holdout-regression") process.exit(1);
+' "$FIN_SF7" \
+  && pass "31b: SF-7 numeric holdout regression is flagged even when baselineHoldout.ok=false" \
+  || fail "31b failed ($FIN_SF7)"
+
+# SF-1: corrupt .worktree-runs.json is preserved (never silently reset to []) by linked-worktree init
+printf '{broken-registry' > "$R_SF/autoresearch/.worktree-runs.json"
+(cd "$R_SF" && git worktree add -q -b wt-sf1 "$R_SF/.wt-sf1" HEAD)
+(cd "$R_SF/.wt-sf1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sf1-wt --goal "sf1" --scope "src/**" --metric m --direction higher_is_better --verify "node eval/verify.mjs" --no-fork >/dev/null 2>&1)
+[[ "$(cat "$R_SF/autoresearch/.worktree-runs.json")" == "{broken-registry" ]] \
+  && pass "31c: SF-1 corrupt .worktree-runs.json is preserved instead of reset to []" \
+  || fail "31c failed: $(cat "$R_SF/autoresearch/.worktree-runs.json")"
+(cd "$R_SF" && git worktree remove -f "$R_SF/.wt-sf1" >/dev/null 2>&1 || true)
+rm -rf "$R_SF"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

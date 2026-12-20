@@ -221,7 +221,9 @@ else:
             try:
                 with open(regret_abs, "r", encoding="utf-8") as rf:
                     regret_doc = json.load(rf)
-                if int(regret_doc.get("rubric_epoch", 1)) == int(manifest.get("rubric_epoch", 1)):
+                r_ep_raw = regret_doc.get("rubric_epoch")
+                m_ep_raw = manifest.get("rubric_epoch")
+                if int(r_ep_raw if r_ep_raw is not None else 1) == int(m_ep_raw if m_ep_raw is not None else 1):
                     compact_regret = json.dumps(regret_doc, separators=(",", ":"), ensure_ascii=False)
                     if len(compact_regret) > 800:
                         compact_regret = compact_regret[:797] + "..."
@@ -356,7 +358,9 @@ else:
             for att in (prob.get("attempts") or []):
                 if not att.get("accepted"):
                     continue
-                if current_run_dir and att.get("run_dir") != current_run_dir:
+                norm_cur_rd = str(current_run_dir or "").replace("\\", "/").lstrip("./").rstrip("/")
+                norm_att_rd = str(att.get("run_dir") or "").replace("\\", "/").lstrip("./").rstrip("/")
+                if norm_cur_rd and norm_att_rd != norm_cur_rd:
                     continue
                 if (att.get("predicted") or []) and not (att.get("fixed") or []) and (att.get("missed") or []):
                     zero_hit_kept.append({

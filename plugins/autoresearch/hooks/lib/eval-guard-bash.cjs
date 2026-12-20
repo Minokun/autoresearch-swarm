@@ -856,12 +856,13 @@ function checkPureReadOnlyNodeFsCode(code, ctx) {
   return { ok: true, denyResult: null };
 }
 
-const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs'];
+const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
 
 const CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
     'force', 'force-eval', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim',
+    'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
     'bootstrap-ci', 'summary', 'pretty', 'help',
@@ -872,6 +873,9 @@ const CLI_BOOLEAN_FLAGS = {
   ]),
   'learnings.mjs': new Set([
     'resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help',
+  ]),
+  'fork-select.mjs': new Set([
+    'shared-resource', 'help',
   ]),
 };
 
@@ -1422,6 +1426,8 @@ function createBashEvaluator(deps) {
             }
             results.push(evaluateBashCommand(activeDir, cwd, val, { holdoutCmdScreen: true }));
           }
+        } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
+          results.push(checkBashRead(activeDir, cwd, val));
         }
         continue;
       }
@@ -1458,6 +1464,13 @@ function createBashEvaluator(deps) {
           category: 'privileged-learnings-mutation',
           reason: "Autoresearch eval-guard: 'learnings.mjs feedback' / 'consolidate --apply' mutates LEARNINGS utility/content state and requires operator confirmation.",
         });
+      }
+    }
+
+    if (cliName === 'fork-select.mjs') {
+      const targetPos = subcommand ? positional.slice(1) : positional;
+      for (const p of targetPos) {
+        results.push(checkBashRead(activeDir, cwd, p));
       }
     }
 

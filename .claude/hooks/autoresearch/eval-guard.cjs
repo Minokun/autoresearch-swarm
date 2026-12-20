@@ -236,11 +236,17 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     }
   }
 
+  const inferredOriginRoot =
+    originRepoRoot ||
+    (wtCtx && wtCtx.isLinkedWorktree && wtCtx.worktreeRoot === manifestRepoRoot
+      ? wtCtx.originRepoRoot
+      : null);
+
   const wtMatchesOrigin = Boolean(
     wtCtx &&
       wtCtx.isLinkedWorktree &&
       (wtCtx.originRepoRoot === manifestRepoRoot ||
-        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
+        (inferredOriginRoot && wtCtx.originRepoRoot === inferredOriginRoot))
   );
 
   // Check linked worktree root before manifestRepoRoot because swarm worktrees
@@ -250,8 +256,8 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
     effectiveRoot = wtCtx.worktreeRoot;
   } else if (isInsideDir(absTarget, manifestRepoRoot)) {
     effectiveRoot = manifestRepoRoot;
-  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
-    effectiveRoot = originRepoRoot;
+  } else if (inferredOriginRoot && isInsideDir(absTarget, inferredOriginRoot)) {
+    effectiveRoot = inferredOriginRoot;
   } else {
     return { decision: 'allow' };
   }
@@ -269,8 +275,8 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
-    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
-  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+    (inferredOriginRoot && absTarget === path.join(inferredOriginRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, inferredOriginRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
   const isUtilitySidecar = utilityRoots.some((rootDir) => {
     const r = toPosix(path.relative(rootDir, absTarget));
     return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);

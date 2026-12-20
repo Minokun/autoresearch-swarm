@@ -541,5 +541,29 @@ if ("L-004" in sc.entries || sc.entries["L-005"]?.helped_keep !== 2) process.exi
   && pass "W2-1: consolidate --apply merges folded duplicate utility counters idempotently" \
   || fail "W2-1: fold counter merge failed"
 
+# SF-10: atomic stale-lock reclamation reclaims stale lock without touching fresh lock
+SF10_DIR=$(mktemp -d)
+SF10_MD="$SF10_DIR/autoresearch/LEARNINGS.md"
+mkdir -p "$SF10_DIR/autoresearch"
+SF10_LOCK=$(node -e '
+const fs=require("fs"),os=require("os"),path=require("path"),crypto=require("crypto");
+const canon=fs.realpathSync(process.argv[1]);
+const h=crypto.createHash("sha256").update(canon).digest("hex");
+console.log(path.join(os.tmpdir(),`ar-learnings-${h}.lock`));
+' "$SF10_DIR/autoresearch")
+node "$LEARNINGS_JS" append "$SF10_MD" --type VALIDATED --source sf10 --summary "Seed lock test" >/dev/null
+SF10_FILE_LOCK=$(node -e '
+const fs=require("fs"),os=require("os"),path=require("path"),crypto=require("crypto");
+const canon=fs.realpathSync(process.argv[1]);
+const h=crypto.createHash("sha256").update(canon).digest("hex");
+console.log(path.join(os.tmpdir(),`ar-learnings-${h}.lock`));
+' "$SF10_MD")
+printf '{"pid":999999,"token":"stale-tok","timestamp":1}\n' > "$SF10_FILE_LOCK"
+SF10_OUT=$(node "$LEARNINGS_JS" append "$SF10_MD" --type VALIDATED --source sf10 --summary "After stale lock" 2>&1)
+[[ "$SF10_OUT" == *'"status":"appended"'* && ! -e "$SF10_FILE_LOCK" && ! -e "${SF10_FILE_LOCK}.reclaim.lock" ]] \
+  && pass "SF-10: atomic stale-lock reclamation clears stale lock and reclaim lock cleanly" \
+  || fail "SF-10 failed ($SF10_OUT)"
+rm -rf "$SF10_DIR"
+
 printf '\nSummary: %d passed, %d failed (total %d)\n' "$PASS" "$FAIL" "$TOTAL"
 [[ "$FAIL" -eq 0 ]]

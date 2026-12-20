@@ -999,6 +999,28 @@ AGY_W21_OUT=$(printf '{"cwd":"%s","toolCall":{"name":"write_file","args":{"Path"
 rm -rf "$AGY_W21"
 assert_contains '"deny"' "$AGY_W21_OUT" "antigravity eval-guard denies write to LEARNINGS.utility.json"
 
+# SF-9: rsi-critic.py handles explicit null rubric_epoch and normalizes backslash run_dir
+"$PYTHON_BIN" - "$SKILL_DIR/workflows/rsi-critic.py" <<'PY' \
+  && pass "SF-9: antigravity rsi-critic.py handles null rubric_epoch and normalized run_dir" \
+  || fail "SF-9: antigravity rsi-critic.py null rubric_epoch / run_dir normalization failed"
+import json, os, sys, tempfile, textwrap
+wf = sys.argv[1]
+src = open(wf, "r", encoding="utf-8").read()
+s = src.index("    regret_excerpt =")
+e = src.index("    guard_drift_rules =")
+block = textwrap.dedent(src[s:e])
+with tempfile.TemporaryDirectory() as td:
+    rd = os.path.join(td, "autoresearch", "rsi-sf9")
+    os.makedirs(rd, exist_ok=True)
+    with open(os.path.join(rd, "regret-digest.json"), "w", encoding="utf-8") as fh:
+        json.dump({"rubric_epoch": None, "note": "ok"}, fh)
+    ns = {"os": os, "json": json, "manifest": {"rubric_epoch": None}, "repo_root": td, "run_dir_rel": "autoresearch/rsi-sf9"}
+    exec("def _f():\n" + "\n".join("    " + ln for ln in block.splitlines()) + "\n    return regret_excerpt\n", ns)
+    out = ns["_f"]()
+    assert "ok" in out, f"unexpected regret_excerpt: {out}"
+assert 'norm_att_rd != norm_cur_rd' in src
+PY
+
 grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && grep -q 'holdout record' "$SKILL_DIR/discover.md" \
   && grep -q 'closeout-check' "$SKILL_DIR/discover.md" \

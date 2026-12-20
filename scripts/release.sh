@@ -162,7 +162,7 @@ $CHANGELOG
 
 ### Verified before publication
 - [x] Canonical transform produced no pre-existing drift
-- [x] Claude, OpenCode, Codex, and Muse versions agree
+- [x] Claude, OpenCode, Codex, pi, and Muse versions agree
 - [x] All 16 verification suites pass (antigravity, assert-eval, claude-swarm, codex, devin, dsh, eval-auditor, hooks, install, learnings, maintenance, orchestrator, pi, regression, rsi, swarm-ctl)
 - [x] Disposable clean installs execute bundled helpers
 - [ ] Pull-request matrix passes on Linux, macOS, and Windows/Git Bash

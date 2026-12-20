@@ -1163,6 +1163,7 @@ function cmdAuditRuns(rootDirInput, opts) {
   const rootDirRaw = rootDirInput || 'autoresearch';
   const rootResolved = path.resolve(rootDirRaw);
   const byRealPath = new Map();
+  const warnings = [];
 
   if (fs.existsSync(rootResolved)) {
     let rootStat;
@@ -1205,7 +1206,9 @@ function cmdAuditRuns(rootDirInput, opts) {
     if (fs.existsSync(wtRegistryPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(wtRegistryPath, 'utf8'));
-        if (Array.isArray(parsed)) {
+        if (!Array.isArray(parsed)) {
+          warnings.push(`worktree_registry_corrupt: non-array JSON in ${wtRegistryPath}`);
+        } else {
           for (const item of parsed) {
             if (!item || typeof item.run_dir_abs !== 'string' || !item.run_dir_abs.trim()) continue;
             let existsDir = false;
@@ -1231,8 +1234,8 @@ function cmdAuditRuns(rootDirInput, opts) {
             }
           }
         }
-      } catch {
-        // fail-soft on corrupt/partial .worktree-runs.json
+      } catch (err) {
+        warnings.push(`worktree_registry_corrupt: ${wtRegistryPath}: ${err?.message || err}`);
       }
     }
   }
@@ -1261,6 +1264,7 @@ function cmdAuditRuns(rootDirInput, opts) {
     active: activeCount,
     needs_attention: needsAttentionCount,
     runs: cleanedRuns,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

@@ -5,6 +5,7 @@
 // Devin supports only block/approve, so scope violations are hard blocks.
 // Always fails open on unexpected errors.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const {
@@ -1368,11 +1369,17 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     }
   }
 
+  const inferredOriginRoot =
+    originRepoRoot ||
+    (wtCtx && wtCtx.isLinkedWorktree && wtCtx.worktreeRoot === manifestRepoRoot
+      ? wtCtx.originRepoRoot
+      : null);
+
   const wtMatchesOrigin = Boolean(
     wtCtx &&
       wtCtx.isLinkedWorktree &&
       (wtCtx.originRepoRoot === manifestRepoRoot ||
-        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
+        (inferredOriginRoot && wtCtx.originRepoRoot === inferredOriginRoot))
   );
 
   // Check linked worktree root before manifestRepoRoot because swarm worktrees
@@ -1382,8 +1389,8 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
     effectiveRoot = wtCtx.worktreeRoot;
   } else if (isInsideDir(absTarget, manifestRepoRoot)) {
     effectiveRoot = manifestRepoRoot;
-  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
-    effectiveRoot = originRepoRoot;
+  } else if (inferredOriginRoot && isInsideDir(absTarget, inferredOriginRoot)) {
+    effectiveRoot = inferredOriginRoot;
   } else {
     return { action: 'pass' };
   }
@@ -1401,8 +1408,8 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   const isPersistentSim = relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
-    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
-  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+    (inferredOriginRoot && absTarget === path.join(inferredOriginRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, inferredOriginRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
   const isUtilitySidecar = utilityRoots.some((rootDir) => {
     const r = toPosix(path.relative(rootDir, absTarget));
     return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);
@@ -1868,6 +1875,166 @@ function handleDevinGit(activeDir, cwd, words, manifest, ctx = {}) {
   return null;
 }
 
+const DEVIN_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
+const DEVIN_CLI_BOOLEAN_FLAGS = {
+  'rsi-gate.mjs': new Set([
+    'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
+    'force', 'force-eval', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim',
+    'ack-degraded-holdout',
+    'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
+    'all', 'all-superseded', 'force-primary-only', 'force-order',
+    'bootstrap-ci', 'summary', 'pretty', 'help',
+  ]),
+  'swarm-ctl.mjs': new Set([
+    'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
+    'invalidate-repairs', 'skip-repair-cleanup',
+  ]),
+  'learnings.mjs': new Set([
+    'resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help',
+  ]),
+  'fork-select.mjs': new Set([
+    'shared-resource', 'help',
+  ]),
+};
+let devinCanonicalCliRegistry = null;
+
+function getDevinCanonicalCliRegistry() {
+  if (devinCanonicalCliRegistry) return devinCanonicalCliRegistry;
+  const byName = {};
+  const relDirs = [
+    '../skills/autoresearch/scripts',
+    '../../skills/autoresearch/scripts',
+    '../../../scripts',
+    '../../scripts',
+  ];
+  for (const cliName of DEVIN_CANONICAL_CLI_NAMES) {
+    const paths = new Set();
+    const hashes = new Set();
+    for (const relDir of relDirs) {
+      const candidate = path.resolve(__dirname, relDir, cliName);
+      if (fs.existsSync(candidate)) {
+        paths.add(realpathSafe(candidate));
+        try {
+          hashes.add(crypto.createHash('sha256').update(fs.readFileSync(candidate)).digest('hex'));
+        } catch { /* ignore */ }
+      }
+    }
+    byName[cliName] = { paths, hashes };
+  }
+  devinCanonicalCliRegistry = byName;
+  return byName;
+}
+
+function resolveDevinCanonicalCliName(cwd, scriptTok) {
+  if (!scriptTok || scriptTok.startsWith('-')) return null;
+  const base = path.basename(scriptTok);
+  if (!DEVIN_CANONICAL_CLI_NAMES.includes(base)) return null;
+  const registry = getDevinCanonicalCliRegistry()[base];
+  if (!registry) return null;
+  const absTarget = path.isAbsolute(scriptTok) ? realpathSafe(scriptTok) : realpathSafe(path.resolve(cwd, scriptTok));
+  if (registry.paths.has(absTarget)) return base;
+  if (!fs.existsSync(absTarget)) return null;
+  try {
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
+    if (registry.hashes.has(hash)) return base;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, aliasDepth) {
+  const boolFlags = DEVIN_CLI_BOOLEAN_FLAGS[cliName] || new Set();
+  const subcommand = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : '';
+  const hasForce = cliArgs.includes('--force');
+  const positional = [];
+  let endOfOpts = false;
+
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (!endOfOpts && arg === '--') {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const flagName = eq !== -1 ? arg.slice(2, eq) : arg.slice(2);
+      if (boolFlags.has(flagName) && eq === -1) continue;
+      const val = eq !== -1 ? arg.slice(eq + 1) : (i + 1 < cliArgs.length ? cliArgs[++i] : '');
+      if (cliName === 'rsi-gate.mjs') {
+        if (flagName === 'out' || flagName === 'sync-to') {
+          const ew = checkDevinBashWrite(activeDir, cwd, val);
+          if (ew) return ew;
+        } else if (flagName === 'diagnostics' || flagName === 'record-select') {
+          const er = checkDevinBashRead(activeDir, cwd, val);
+          if (er) return er;
+        } else if (flagName === 'holdout-cmd' && val) {
+          if (
+            subcommand === 'finalize' &&
+            manifest &&
+            manifest.holdout_cmd &&
+            val.trim() !== String(manifest.holdout_cmd).trim() &&
+            !hasForce
+          ) {
+            return 'Autoresearch RSI holdout-cmd-guard: cannot override pinned manifest.holdout_cmd in finalize without --force.';
+          }
+          const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
+          if (subErr) return subErr;
+        }
+      } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
+        const er = checkDevinBashRead(activeDir, cwd, val);
+        if (er) return er;
+      }
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith('-') && arg.length > 1) continue;
+    positional.push(arg);
+  }
+
+  if (cliName === 'learnings.mjs') {
+    let hasApplyFlag = false;
+    for (let j = 0; j < cliArgs.length; j += 1) {
+      const tok = cliArgs[j];
+      if (tok === '--') break;
+      if (tok === '--events-json' && j + 1 < cliArgs.length) {
+        const er = checkDevinBashRead(activeDir, cwd, cliArgs[j + 1]);
+        if (er) return er;
+        j += 1;
+      } else if (tok.startsWith('--events-json=')) {
+        const er = checkDevinBashRead(activeDir, cwd, tok.slice('--events-json='.length));
+        if (er) return er;
+      } else if (tok === '--apply') {
+        hasApplyFlag = true;
+      } else if (tok.startsWith('--apply=')) {
+        const av = tok.slice('--apply='.length);
+        hasApplyFlag = av === 'true' || av === '1';
+      }
+    }
+    const targetPos = subcommand ? positional.slice(1) : positional;
+    for (const p of targetPos) {
+      const er = checkDevinBashRead(activeDir, cwd, p);
+      if (er) return er;
+    }
+    if (subcommand === 'feedback' || (subcommand === 'consolidate' && hasApplyFlag)) {
+      return "Autoresearch eval-guard: 'learnings.mjs feedback' and 'consolidate --apply' are blocked inside Devin exec; run out-of-band as the operator.";
+    }
+  }
+
+  if (cliName === 'fork-select.mjs') {
+    const targetPos = subcommand ? positional.slice(1) : positional;
+    for (const p of targetPos) {
+      const er = checkDevinBashRead(activeDir, cwd, p);
+      if (er) return er;
+    }
+  }
+
+  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
+    return "Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.";
+  }
+
+  return null;
+}
+
 function evaluateDevinShell(activeDir, cwd, command, aliasDepth = 0) {
   if (aliasDepth >= 8) return 'Autoresearch eval-guard: git shell alias recursion exceeded depth cap.';
   const manifest = readOpenManifest(activeDir);
@@ -1992,6 +2159,30 @@ function evaluateDevinShell(activeDir, cwd, command, aliasDepth = 0) {
       continue;
     }
     if (INTERPRETER_EXES.has(exe)) {
+      if (exe === 'node') {
+        let safeForCanonical = true;
+        let scriptIdx = -1;
+        for (let i = 0; i < args.length; i += 1) {
+          const tok = args[i];
+          if (tok === '--') { scriptIdx = i + 1; break; }
+          if (!tok.startsWith('-')) { scriptIdx = i; break; }
+          const opt = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+          if (['--no-warnings', '--no-deprecation', '--trace-warnings', '--enable-source-maps'].includes(opt)) continue;
+          if (opt === '--conditions') { if (!tok.includes('=')) i += 1; continue; }
+          safeForCanonical = false;
+          if (['-e', '--eval', '-p', '--print', '-r', '--require', '--import', '--loader', '--experimental-loader'].includes(opt) && !tok.includes('=')) {
+            i += 1;
+          }
+        }
+        if (safeForCanonical && scriptIdx >= 0 && scriptIdx < args.length) {
+          const cliName = resolveDevinCanonicalCliName(cwd, args[scriptIdx]);
+          if (cliName) {
+            const cliErr = handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, args.slice(scriptIdx + 1), aliasDepth);
+            if (cliErr) return cliErr;
+            continue;
+          }
+        }
+      }
       const inPlace = (exe === 'perl' || exe === 'ruby') && args.some((a) => /^-[^-]*i/.test(a));
       for (const code of extractInlineCodesFromArgs(args)) {
         const inlineErr = checkDevinInlineScript(activeDir, cwd, code, { isNode: exe === 'node' });

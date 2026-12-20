@@ -720,5 +720,33 @@ printf '%s' "$DSH_W21_OUT" | grep -q '"ba":"ask"' \
   && pass "dsh eval-guard-core asks on learnings.mjs consolidate --apply" \
   || fail "dsh eval-guard-core asks on learnings.mjs consolidate --apply (got: $DSH_W21_OUT)"
 
+# SF-12: DSH canonical CLI flag inspection
+DSH_SF12_OUT=$(node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { evaluateToolCall } = await import(pathToFileURL(process.argv[1]).href);
+const root = process.argv[2];
+const ws = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-sf12-"));
+fs.mkdirSync(path.join(ws, "autoresearch", "rsi-dsh"), { recursive: true });
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", ".ar-active"), "2026-12-20T00:00:00Z\n");
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", "rsi-manifest.json"), JSON.stringify({ repo_root: ws, run_dir: "autoresearch/rsi-dsh", status: "active", scope: ["src/**"], holdout_patterns: ["holdout/**"] }));
+const run = (command) => evaluateToolCall({ toolName: "bash", cwd: ws, args: { command } })?.decision;
+const res = {
+  diag: run(`node "${root}/scripts/rsi-gate.mjs" stepping-stone add --manifest autoresearch/rsi-dsh/rsi-manifest.json --diagnostics holdout/sealed.json --sha abc --metric 1 --orthogonal-metric r=1:higher_is_better --axis a --summary s --guard-passed true`),
+  out: run(`node "${root}/scripts/rsi-gate.mjs" brief --manifest autoresearch/rsi-dsh/rsi-manifest.json --out holdout/out.md`),
+  ev: run(`node "${root}/scripts/learnings.mjs" feedback autoresearch/LEARNINGS.md --events-json holdout/ev.json`),
+  gh: run(`node "${root}/scripts/fork-select.mjs" plan-branches --guided-history holdout/hist.tsv`),
+  at: run(`node "${root}/scripts/learnings.mjs" consolidate autoresearch/LEARNINGS.md --apply=true`),
+  af: run(`node "${root}/scripts/learnings.mjs" consolidate autoresearch/LEARNINGS.md --apply=false`),
+};
+fs.rmSync(ws, { recursive: true, force: true });
+console.log(JSON.stringify(res));
+' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT" 2>&1 || true)
+node -e 'const r=JSON.parse(process.argv[1]); if(r.diag!=="deny"||r.out!=="deny"||r.ev!=="deny"||r.gh!=="deny"||r.at!=="ask"||r.af!=="allow") process.exit(1);' "$DSH_SF12_OUT" \
+  && pass "SF-12: dsh canonical CLI screens --diagnostics/--out/--events-json/--guided-history and --apply=true/false" \
+  || fail "SF-12: dsh canonical CLI check failed (got: $DSH_SF12_OUT)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

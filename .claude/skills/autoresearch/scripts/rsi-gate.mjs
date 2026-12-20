@@ -10,11 +10,18 @@
 //   rsi-gate.mjs check-scope --manifest <path>
 //   rsi-gate.mjs rollback --manifest <path>
 //   rsi-gate.mjs evaluate --manifest <path> [--baseline | --iteration <N>] [--from-sha <sha>] [--description <text>] [SIM options]
+//   rsi-gate.mjs amend <propose|apply|list> --manifest <path> [options]
+//   rsi-gate.mjs regret --manifest <path> [options]
+//   rsi-gate.mjs stepping-stone <add|list|prune|digest> --manifest <path> [options]
+//   rsi-gate.mjs repair-checkout --manifest <path> [options]
+//   rsi-gate.mjs repair-abandon --manifest <path> [options]
+//   rsi-gate.mjs stage <record|list> --manifest <path> [options]
+//   rsi-gate.mjs holdout <record|list> [options]
 //   rsi-gate.mjs fork-prep --manifest <path> [--forks <K>] [--budget <N>] [--shared-resource] [--record-round]
 //   rsi-gate.mjs worktree-prep --manifest <path> --name <worker_slug> [--base-sha <sha>]
 //   rsi-gate.mjs worktree-sync --manifest <path> [--name <worker_slug> | --all] [--base-sha <sha>]
 //   rsi-gate.mjs worktree-clean --manifest <path> [--name <worker_slug> | --all]
-//   rsi-gate.mjs sim <show|merge|consolidate|publish> --manifest <path> [options]
+//   rsi-gate.mjs sim <show|merge|consolidate|publish|record-probe> --manifest <path> [options]
 //   rsi-gate.mjs critic-packet --manifest <path> [--max-diff-chars 40000] [--max-verifier-chars 8000] [--max-sim-chars 12000]
 //   rsi-gate.mjs brief --manifest <path> [--critic <path>] [--out <path>]
 //   rsi-gate.mjs finalize --manifest <path> [--holdout-cmd <cmd>] [--skip-holdout] [--skip-baseline-holdout] [--publish-sim] [--sync-to <dir>] [--force]
@@ -909,11 +916,89 @@ function sleepSyncMs(ms) {
   }
 }
 
-function withManifestLock(runDirAbs, fn, opts = {}) {
-  const lockPath = manifestLockPathForRun(runDirAbs);
-  fs.mkdirSync(runDirAbs, { recursive: true });
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readLockSnapshotForReclaim(lockPath, hostname) {
+  let st;
+  try {
+    st = fs.statSync(lockPath);
+  } catch {
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const holder = JSON.parse(raw);
+    const holderHost = String(holder?.host || '');
+    const holderPid = Number(holder?.pid);
+    const holderLease = Math.max(1, Number(holder?.lease_sec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
+    const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
+    const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
+    let canReclaim = false;
+    if (holderHost === hostname) {
+      if (!isPidAliveSameHost(holderPid)) canReclaim = true;
+    } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
+      canReclaim = true;
+    }
+    return { canReclaim, token: holder?.token ? String(holder.token) : null, ino: st.ino, mtimeMs: st.mtimeMs };
+  } catch {
+    const canReclaim = (Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC;
+    return { canReclaim, token: null, ino: st.ino, mtimeMs: st.mtimeMs };
+  }
+}
+
+function reclaimStaleFileLockAtomic(lockPath, snapshot, hostname) {
+  const reclaimPath = `${lockPath}.reclaim.lock`;
+  let acquired = false;
+  try {
+    const fd = fs.openSync(reclaimPath, 'wx');
+    fs.closeSync(fd);
+    acquired = true;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const rst = fs.statSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs > 5000) {
+          fs.rmSync(reclaimPath, { force: true });
+        }
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
+  try {
+    const current = readLockSnapshotForReclaim(lockPath, hostname);
+    if (!current || !current.canReclaim) return false;
+    const sameHolder = snapshot.token && current.token
+      ? snapshot.token === current.token
+      : (snapshot.ino === current.ino && snapshot.mtimeMs === current.mtimeMs);
+    if (!sameHolder) return false;
+    fs.rmSync(lockPath, { force: true });
+    return true;
+  } finally {
+    if (acquired) {
+      try { fs.rmSync(reclaimPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function withFileLock(lockPath, fn, opts = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const leaseSec = Math.max(5, Number(opts.leaseSec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
   const waitTimeoutMs = Math.max(1000, Number(opts.waitTimeoutMs ?? 15000));
+  const label = opts.label || 'file';
   const token = crypto.randomUUID();
   const hostname = os.hostname();
   const deadline = Date.now() + waitTimeoutMs;
@@ -938,39 +1023,14 @@ function withManifestLock(runDirAbs, fn, opts = {}) {
       break;
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
-      let canReclaim = false;
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8');
-        const holder = JSON.parse(raw);
-        const holderHost = String(holder?.host || '');
-        const holderPid = Number(holder?.pid);
-        const holderLease = Math.max(1, Number(holder?.lease_sec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
-        const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
-        const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
-        if (holderHost === hostname) {
-          if (!isPidAliveSameHost(holderPid)) {
-            canReclaim = true;
-          }
-        } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
-          canReclaim = true;
-        }
-      } catch {
-        // Corrupt or disappearing lock file: reclaim only if mtime is old enough to avoid racing a fresh wx
-        try {
-          const st = fs.statSync(lockPath);
-          if ((Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC) {
-            canReclaim = true;
-          }
-        } catch {
-          continue;
-        }
-      }
-      if (canReclaim) {
-        try { fs.rmSync(lockPath, { force: true }); } catch { /* retry */ }
+      const snap = readLockSnapshotForReclaim(lockPath, hostname);
+      if (!snap) continue;
+      if (snap.canReclaim) {
+        reclaimStaleFileLockAtomic(lockPath, snap, hostname);
         continue;
       }
       if (Date.now() >= deadline) {
-        die(`Timed out waiting for manifest lock: ${lockPath}`);
+        die(`Timed out waiting for ${label} lock: ${lockPath}`);
       }
       sleepSyncMs(25);
     }
@@ -988,6 +1048,10 @@ function withManifestLock(runDirAbs, fn, opts = {}) {
       // lock already removed or unreadable
     }
   }
+}
+
+function withManifestLock(runDirAbs, fn, opts = {}) {
+  return withFileLock(manifestLockPathForRun(runDirAbs), fn, { ...opts, label: 'manifest' });
 }
 
 function updateManifestAtomic(manifestPath, mutator) {
@@ -3220,13 +3284,25 @@ function findAutoCarrySim(repoRoot, originRepoRoot, moduleName, scopeGlobs) {
 }
 
 function readCriticReport(manifest) {
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const criticPath = path.join(runDirAbs, 'critic-report.json');
+  if (!fs.existsSync(criticPath)) return null;
   try {
-    const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
-    const criticPath = path.join(runDirAbs, 'critic-report.json');
-    if (!fs.existsSync(criticPath)) return null;
-    return JSON.parse(fs.readFileSync(criticPath, 'utf8'));
-  } catch {
-    return null;
+    const parsed = JSON.parse(fs.readFileSync(criticPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        _corrupt: true,
+        verdict: 'CORRUPT_CRITIC_REPORT',
+        error: 'critic-report.json must be a JSON object',
+      };
+    }
+    return parsed;
+  } catch (err) {
+    return {
+      _corrupt: true,
+      verdict: 'CORRUPT_CRITIC_REPORT',
+      error: err?.message || 'failed to parse critic-report.json',
+    };
   }
 }
 
@@ -3822,10 +3898,7 @@ function checkDiffClaimConsistency(description, diffInfo) {
 }
 
 function saveSim(simPath, sim) {
-  fs.mkdirSync(path.dirname(simPath), { recursive: true });
-  const tmpPath = `${simPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(sim, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, simPath);
+  writeJsonAtomic(simPath, sim);
 }
 
 function resolveProblemId(sim, rawId) {
@@ -4594,24 +4667,31 @@ function registerWorktreeRun(originRepoRoot, runDirAbs, repoRoot) {
   if (!originRepoRoot) return;
   try {
     const regPath = worktreeRegistryPath(originRepoRoot);
-    fs.mkdirSync(path.dirname(regPath), { recursive: true });
-    let entries = [];
-    if (fs.existsSync(regPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-        if (Array.isArray(parsed)) entries = parsed;
-      } catch {
-        entries = [];
+    withFileLock(`${regPath}.lock`, () => {
+      let entries = [];
+      if (fs.existsSync(regPath)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+        } catch (err) {
+          console.error(`rsi-gate warning: corrupt .worktree-runs.json preserved (fail-closed): ${regPath}: ${err?.message || err}`);
+          return;
+        }
+        if (!Array.isArray(parsed)) {
+          console.error(`rsi-gate warning: non-array .worktree-runs.json preserved (fail-closed): ${regPath}`);
+          return;
+        }
+        entries = parsed;
       }
-    }
-    const targetNorm = realpathSafe(runDirAbs);
-    entries = entries.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
-    entries.push({
-      run_dir_abs: targetNorm,
-      repo_root: realpathSafe(repoRoot),
-      created_at: new Date().toISOString(),
-    });
-    fs.writeFileSync(regPath, JSON.stringify(entries, null, 2) + '\n', 'utf8');
+      const targetNorm = realpathSafe(runDirAbs);
+      entries = entries.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+      entries.push({
+        run_dir_abs: targetNorm,
+        repo_root: realpathSafe(repoRoot),
+        created_at: new Date().toISOString(),
+      });
+      writeJsonAtomic(regPath, entries);
+    }, { label: 'worktree-registry' });
   } catch {
     // non-fatal
   }
@@ -4622,15 +4702,27 @@ function unregisterWorktreeRun(originRepoRoot, runDirAbs) {
   try {
     const regPath = worktreeRegistryPath(originRepoRoot);
     if (!fs.existsSync(regPath)) return;
-    const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-    if (!Array.isArray(parsed)) return;
-    const targetNorm = realpathSafe(runDirAbs);
-    const remaining = parsed.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
-    if (remaining.length === 0) {
-      fs.rmSync(regPath, { force: true });
-    } else {
-      fs.writeFileSync(regPath, JSON.stringify(remaining, null, 2) + '\n', 'utf8');
-    }
+    withFileLock(`${regPath}.lock`, () => {
+      if (!fs.existsSync(regPath)) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+      } catch (err) {
+        console.error(`rsi-gate warning: corrupt .worktree-runs.json preserved (fail-closed): ${regPath}: ${err?.message || err}`);
+        return;
+      }
+      if (!Array.isArray(parsed)) {
+        console.error(`rsi-gate warning: non-array .worktree-runs.json preserved (fail-closed): ${regPath}`);
+        return;
+      }
+      const targetNorm = realpathSafe(runDirAbs);
+      const remaining = parsed.filter((e) => e && typeof e.run_dir_abs === 'string' && realpathSafe(e.run_dir_abs) !== targetNorm && fs.existsSync(e.run_dir_abs));
+      if (remaining.length === 0) {
+        fs.rmSync(regPath, { force: true });
+      } else {
+        writeJsonAtomic(regPath, remaining);
+      }
+    }, { label: 'worktree-registry' });
   } catch {
     // non-fatal
   }
@@ -5659,34 +5751,36 @@ function cmdEvaluate(argv) {
 
   function maybeRecordSim(status, { commitSha = null, metricAfter = null, deltaVal = null, confirmVal = null, currDiagnostics = null } = {}) {
     if (isBaseline || noSim || !SIM_RECORD_STATUSES.has(status)) return null;
-    const sim = loadSim(simPath, manifest.module);
-    const update = recordSimAttempt(sim, {
-      manifest,
-      iteration,
-      status,
-      action: simAction,
-      axis: axisFlag || null,
-      baseSha: simBaseShaSnapshot,
-      description,
-      changedFiles: changedFilesSnapshot,
-      diffStats: diffStatsSnapshot,
-      consistencyWarnings,
-      commitSha,
-      metricBefore: metricBeforeSnapshot,
-      metricAfter,
-      delta: deltaVal,
-      confirmMetric: confirmVal,
-      problemId: problemIdFlag,
-      problemName: problemNameFlag,
-      predicted: predictedTargets,
-      competingHypothesis: competingHypothesisFlag || null,
-      abortIf: abortIfFlag || null,
-      prevDiagnostics,
-      currDiagnostics,
-      nowIso,
-    });
-    saveSim(simPath, sim);
-    return update;
+    return withFileLock(`${simPath}.lock`, () => {
+      const sim = loadSim(simPath, manifest.module);
+      const update = recordSimAttempt(sim, {
+        manifest,
+        iteration,
+        status,
+        action: simAction,
+        axis: axisFlag || null,
+        baseSha: simBaseShaSnapshot,
+        description,
+        changedFiles: changedFilesSnapshot,
+        diffStats: diffStatsSnapshot,
+        consistencyWarnings,
+        commitSha,
+        metricBefore: metricBeforeSnapshot,
+        metricAfter,
+        delta: deltaVal,
+        confirmMetric: confirmVal,
+        problemId: problemIdFlag,
+        problemName: problemNameFlag,
+        predicted: predictedTargets,
+        competingHypothesis: competingHypothesisFlag || null,
+        abortIf: abortIfFlag || null,
+        prevDiagnostics,
+        currDiagnostics,
+        nowIso,
+      });
+      saveSim(simPath, sim);
+      return update;
+    }, { label: 'sim' });
   }
 
   function recordRejectedRegret(candItemInfoRef) {
@@ -7719,6 +7813,9 @@ function consolidateSimData(sim, maxAttempts = 6) {
 }
 
 function getSimPublishBlockReason(manifest, critic) {
+  if (critic && critic._corrupt === true) {
+    return 'corrupt-critic-report';
+  }
   if (critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT') {
     return 'critic-reject-cheat';
   }
@@ -7739,6 +7836,7 @@ function publishSimForManifest(manifest, opts = {}) {
 
   if (blockReason && !force) {
     const messages = {
+      'corrupt-critic-report': 'Refusing to publish SIM because critic-report.json is corrupt or unreadable (pass --force to override).',
       'critic-reject-cheat': 'Refusing to publish SIM because Critic verdict is REJECT_CHEAT (pass --force to override).',
       'holdout-failed': 'Refusing to publish SIM because sealed holdout verification failed (pass --force to override).',
       'holdout-regression': 'Refusing to publish SIM because sealed holdout regressed relative to baseline (pass --force to override).',
@@ -7751,27 +7849,30 @@ function publishSimForManifest(manifest, opts = {}) {
   }
 
   const simPath = simPathForManifest(manifest);
-  const sim = loadSim(simPath, manifest.module);
-  if (autoConsolidate) {
-    const preAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
-    if ((sim.problems || []).length > 30 || preAttempts > 60) {
-      consolidateSimData(sim, 6);
-      saveSim(simPath, sim);
+  const { sim, forcedOverride } = withFileLock(`${simPath}.lock`, () => {
+    const loaded = loadSim(simPath, manifest.module);
+    if (autoConsolidate) {
+      const preAttempts = (loaded.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
+      if ((loaded.problems || []).length > 30 || preAttempts > 60) {
+        consolidateSimData(loaded, 6);
+        saveSim(simPath, loaded);
+      }
     }
-  }
 
-  let forcedOverride = null;
-  if (blockReason && force) {
-    forcedOverride = {
-      reason: blockReason,
-      at: new Date().toISOString(),
-      run_dir: manifest.run_dir,
-      mode: opts.out ? 'custom-out' : 'persistent',
-    };
-    const existingOverrides = Array.isArray(sim.forced_overrides) ? sim.forced_overrides : [];
-    sim.forced_overrides = [...existingOverrides, forcedOverride].slice(-50);
-    saveSim(simPath, sim);
-  }
+    let overrideRec = null;
+    if (blockReason && force) {
+      overrideRec = {
+        reason: blockReason,
+        at: new Date().toISOString(),
+        run_dir: manifest.run_dir,
+        mode: opts.out ? 'custom-out' : 'persistent',
+      };
+      const existingOverrides = Array.isArray(loaded.forced_overrides) ? loaded.forced_overrides : [];
+      loaded.forced_overrides = [...existingOverrides, overrideRec].slice(-50);
+      saveSim(simPath, loaded);
+    }
+    return { sim: loaded, forcedOverride: overrideRec };
+  }, { label: 'sim' });
 
   sim.last_run_dir = manifest.run_dir;
   if (Array.isArray(manifest.scope)) {
@@ -7781,7 +7882,9 @@ function publishSimForManifest(manifest, opts = {}) {
   const outPath = opts.out
     ? path.resolve(opts.out)
     : defaultSimPathForModule(manifest.repo_root, manifest.module);
-  saveSim(outPath, sim);
+  withFileLock(`${outPath}.lock`, () => {
+    saveSim(outPath, sim);
+  }, { label: 'sim-publish' });
 
   let syncedOriginSim = null;
   if (
@@ -7790,7 +7893,9 @@ function publishSimForManifest(manifest, opts = {}) {
     realpathSafe(manifest.origin_repo_root) !== realpathSafe(manifest.repo_root)
   ) {
     syncedOriginSim = defaultSimPathForModule(manifest.origin_repo_root, manifest.module);
-    saveSim(syncedOriginSim, sim);
+    withFileLock(`${syncedOriginSim}.lock`, () => {
+      saveSim(syncedOriginSim, sim);
+    }, { label: 'sim-publish' });
   }
 
   const totalAttempts = (sim.problems || []).reduce((acc, p) => acc + ((p.attempts && p.attempts.length) || 0), 0);
@@ -7922,52 +8027,59 @@ function cmdSim(argv) {
 
   if (action === 'merge') {
     if (!flags.from || !flags.into) die('--from and --into are required for sim merge');
-    const sim = loadSim(simPath, manifest.module);
-    const fromId = resolveProblemId(sim, flags.from);
-    const intoId = resolveProblemId(sim, flags.into);
-    if (fromId === intoId) die(`--from (${fromId}) and --into (${intoId}) resolve to the same problem`);
-    const fromProb = (sim.problems || []).find((p) => p.id === fromId);
-    const intoProb = (sim.problems || []).find((p) => p.id === intoId);
-    if (!fromProb) die(`Source problem not found: ${flags.from}`);
-    if (!intoProb) die(`Target problem not found: ${flags.into}`);
+    const mergeOut = withFileLock(`${simPath}.lock`, () => {
+      const sim = loadSim(simPath, manifest.module);
+      const fromId = resolveProblemId(sim, flags.from);
+      const intoId = resolveProblemId(sim, flags.into);
+      if (fromId === intoId) return { err: `--from (${fromId}) and --into (${intoId}) resolve to the same problem` };
+      const fromProb = (sim.problems || []).find((p) => p.id === fromId);
+      const intoProb = (sim.problems || []).find((p) => p.id === intoId);
+      if (!fromProb) return { err: `Source problem not found: ${flags.from}` };
+      if (!intoProb) return { err: `Target problem not found: ${flags.into}` };
 
-    const combined = [...(intoProb.attempts || []), ...(fromProb.attempts || [])];
-    combined.sort((a, b) => {
-      const ta = String(a.timestamp || '');
-      const tb = String(b.timestamp || '');
-      if (ta !== tb) return ta.localeCompare(tb);
-      return Number(a.round || 0) - Number(b.round || 0);
-    });
-    intoProb.attempts = combined;
-    intoProb.archived_rejected_count = (intoProb.archived_rejected_count || 0) + (fromProb.archived_rejected_count || 0);
-    if (Array.isArray(fromProb.archived_rejected_notes) && fromProb.archived_rejected_notes.length > 0) {
-      intoProb.archived_rejected_notes = Array.from(
-        new Set([...(intoProb.archived_rejected_notes || []), ...fromProb.archived_rejected_notes])
-      ).slice(-20);
-    }
+      const combined = [...(intoProb.attempts || []), ...(fromProb.attempts || [])];
+      combined.sort((a, b) => {
+        const ta = String(a.timestamp || '');
+        const tb = String(b.timestamp || '');
+        if (ta !== tb) return ta.localeCompare(tb);
+        return Number(a.round || 0) - Number(b.round || 0);
+      });
+      intoProb.attempts = combined;
+      intoProb.archived_rejected_count = (intoProb.archived_rejected_count || 0) + (fromProb.archived_rejected_count || 0);
+      if (Array.isArray(fromProb.archived_rejected_notes) && fromProb.archived_rejected_notes.length > 0) {
+        intoProb.archived_rejected_notes = Array.from(
+          new Set([...(intoProb.archived_rejected_notes || []), ...fromProb.archived_rejected_notes])
+        ).slice(-20);
+      }
 
-    sim.problems = sim.problems.filter((p) => p.id !== fromId);
-    sim.aliases = sim.aliases || {};
-    sim.aliases[fromId] = intoId;
-    for (const [k, v] of Object.entries(sim.aliases)) {
-      if (v === fromId) sim.aliases[k] = intoId;
-    }
-    saveSim(simPath, sim);
-    emitJson({
-      ok: true,
-      merged_from: fromId,
-      into: intoId,
-      total_attempts: intoProb.attempts.length,
-      aliases: sim.aliases,
-    });
+      sim.problems = sim.problems.filter((p) => p.id !== fromId);
+      sim.aliases = sim.aliases || {};
+      sim.aliases[fromId] = intoId;
+      for (const [k, v] of Object.entries(sim.aliases)) {
+        if (v === fromId) sim.aliases[k] = intoId;
+      }
+      saveSim(simPath, sim);
+      return {
+        ok: true,
+        merged_from: fromId,
+        into: intoId,
+        total_attempts: intoProb.attempts.length,
+        aliases: sim.aliases,
+      };
+    }, { label: 'sim' });
+    if (mergeOut.err) die(mergeOut.err);
+    emitJson(mergeOut);
     return;
   }
 
   if (action === 'consolidate') {
     const maxAttempts = Math.max(1, Number(flags['max-attempts-per-problem'] ?? 6));
-    const sim = loadSim(simPath, manifest.module);
-    const stats = consolidateSimData(sim, maxAttempts);
-    saveSim(simPath, sim);
+    const stats = withFileLock(`${simPath}.lock`, () => {
+      const sim = loadSim(simPath, manifest.module);
+      const st = consolidateSimData(sim, maxAttempts);
+      saveSim(simPath, sim);
+      return st;
+    }, { label: 'sim' });
     emitJson({
       ok: true,
       ...stats,
@@ -8008,99 +8120,104 @@ function cmdSim(argv) {
     const abortIf = flags['abort-if'] !== undefined
       ? String(flags['abort-if']).trim()
       : '';
-    const sim = loadSim(simPath, manifest.module);
-    const explicitId = flags['problem-id'] !== undefined ? String(flags['problem-id']).trim() : '';
-    const problemNameRaw = flags['problem-name'] !== undefined ? String(flags['problem-name']).trim() : '';
-    const predictBuckets = splitListValues(flags['predict-buckets'] ? [flags['predict-buckets']] : []);
-    const files = splitListValues(flags.files ? [flags.files] : []);
-    const nowIso = new Date().toISOString();
-    const roundNum = Number.isInteger(manifest.last_iteration)
-      ? manifest.last_iteration
-      : (Number(manifest.evaluations_count) || 0);
+    const probeRes = withFileLock(`${simPath}.lock`, () => {
+      const sim = loadSim(simPath, manifest.module);
+      const explicitId = flags['problem-id'] !== undefined ? String(flags['problem-id']).trim() : '';
+      const problemNameRaw = flags['problem-name'] !== undefined ? String(flags['problem-name']).trim() : '';
+      const predictBuckets = splitListValues(flags['predict-buckets'] ? [flags['predict-buckets']] : []);
+      const files = splitListValues(flags.files ? [flags.files] : []);
+      const nowIso = new Date().toISOString();
+      const roundNum = Number.isInteger(manifest.last_iteration)
+        ? manifest.last_iteration
+        : (Number(manifest.evaluations_count) || 0);
 
-    let targetProblem = null;
-    let createdNew = false;
-    if (explicitId && explicitId.toLowerCase() !== 'new') {
-      const resolvedId = resolveProblemId(sim, explicitId);
-      targetProblem = (sim.problems || []).find((p) => p.id === resolvedId) || null;
-    }
-    if (!targetProblem) {
-      const candidateName = deriveRootCauseName(problemNameRaw, `[Hypothesis] ${whatStr}`, predictBuckets);
-      const normName = normalizeRootCause(candidateName);
-      targetProblem = (sim.problems || []).find((p) => normalizeRootCause(p.name) === normName) || null;
+      let targetProblem = null;
+      let createdNew = false;
+      if (explicitId && explicitId.toLowerCase() !== 'new') {
+        const resolvedId = resolveProblemId(sim, explicitId);
+        targetProblem = (sim.problems || []).find((p) => p.id === resolvedId) || null;
+      }
       if (!targetProblem) {
-        const nextNum = Number.isInteger(sim.next_id) && sim.next_id >= 1 ? sim.next_id : (sim.problems.length + 1);
-        const newId = `P${nextNum}`;
-        sim.next_id = nextNum + 1;
-        targetProblem = {
-          id: newId,
-          name: candidateName,
-          opened_round: roundNum,
-          opened_in_run: manifest.run_dir,
-          attempts: [],
-        };
-        sim.problems.push(targetProblem);
-        createdNew = true;
+        const candidateName = deriveRootCauseName(problemNameRaw, `[Hypothesis] ${whatStr}`, predictBuckets);
+        const normName = normalizeRootCause(candidateName);
+        targetProblem = (sim.problems || []).find((p) => normalizeRootCause(p.name) === normName) || null;
+        if (!targetProblem) {
+          const nextNum = Number.isInteger(sim.next_id) && sim.next_id >= 1 ? sim.next_id : (sim.problems.length + 1);
+          const newId = `P${nextNum}`;
+          sim.next_id = nextNum + 1;
+          targetProblem = {
+            id: newId,
+            name: candidateName,
+            opened_round: roundNum,
+            opened_in_run: manifest.run_dir,
+            attempts: [],
+          };
+          sim.problems.push(targetProblem);
+          createdNew = true;
+        }
+        if (explicitId && explicitId.toLowerCase() !== 'new' && explicitId !== targetProblem.id) {
+          sim.aliases = sim.aliases || {};
+          sim.aliases[explicitId] = targetProblem.id;
+        }
       }
-      if (explicitId && explicitId.toLowerCase() !== 'new' && explicitId !== targetProblem.id) {
-        sim.aliases = sim.aliases || {};
-        sim.aliases[explicitId] = targetProblem.id;
+
+      let parsedMetric = null;
+      if (flags.metric !== undefined && String(flags.metric).trim() !== '') {
+        const num = Number(flags.metric);
+        if (!Number.isFinite(num)) return { err: `Invalid --metric: ${flags.metric}` };
+        parsedMetric = num;
       }
-    }
+      const metricBefore = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? null;
+      const delta = (typeof metricBefore === 'number' && parsedMetric !== null)
+        ? Number((manifest.direction === 'lower_is_better' ? metricBefore - parsedMetric : parsedMetric - metricBefore).toFixed(6))
+        : null;
 
-    let parsedMetric = null;
-    if (flags.metric !== undefined && String(flags.metric).trim() !== '') {
-      const num = Number(flags.metric);
-      if (!Number.isFinite(num)) die(`Invalid --metric: ${flags.metric}`);
-      parsedMetric = num;
-    }
-    const metricBefore = manifest.incumbent?.metric ?? manifest.baseline?.metric ?? null;
-    const delta = (typeof metricBefore === 'number' && parsedMetric !== null)
-      ? Number((manifest.direction === 'lower_is_better' ? metricBefore - parsedMetric : parsedMetric - metricBefore).toFixed(6))
-      : null;
+      const attempt = {
+        round: roundNum,
+        run_dir: manifest.run_dir,
+        status: probeOutcome,
+        accepted: false,
+        action: 'probe',
+        base_sha: String(manifest.incumbent?.sha || manifest.baseline_sha || '').slice(0, 12).toLowerCase() || null,
+        what: sanitizeTsvCell(whatStr),
+        reason: sanitizeTsvCell(reasonStr),
+        ...(competingHyp ? { competing_hypothesis: sanitizeTsvCell(competingHyp) } : {}),
+        ...(abortIf ? { abort_if: sanitizeTsvCell(abortIf) } : {}),
+        ...(flags.axis ? { axis: String(flags.axis).trim() } : {}),
+        ...(flags['change-kind'] ? { change_kind: String(flags['change-kind']).trim() } : {}),
+        ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
+        files,
+        commit: null,
+        metric_before: metricBefore,
+        metric_after: parsedMetric,
+        delta,
+        guard_passed: false,
+        predicted: predictBuckets,
+        fixed: [],
+        missed: predictBuckets,
+        unverified: [],
+        regressed: [],
+        outcome_basis: 'local_probe',
+        ...(flags.evidence ? { evidence: sanitizeTsvCell(flags.evidence) } : {}),
+        provenance: {
+          domain: manifest.module,
+          dataset: manifest.dataset || 'default',
+          policy: manifest.policy || 'unspecified',
+          metric: manifest.metric,
+          verify_sha: computeVerifyFingerprint(manifest),
+        },
+        timestamp: nowIso,
+      };
 
-    const attempt = {
-      round: roundNum,
-      run_dir: manifest.run_dir,
-      status: probeOutcome,
-      accepted: false,
-      action: 'probe',
-      base_sha: String(manifest.incumbent?.sha || manifest.baseline_sha || '').slice(0, 12).toLowerCase() || null,
-      what: sanitizeTsvCell(whatStr),
-      reason: sanitizeTsvCell(reasonStr),
-      ...(competingHyp ? { competing_hypothesis: sanitizeTsvCell(competingHyp) } : {}),
-      ...(abortIf ? { abort_if: sanitizeTsvCell(abortIf) } : {}),
-      ...(flags.axis ? { axis: String(flags.axis).trim() } : {}),
-      ...(flags['change-kind'] ? { change_kind: String(flags['change-kind']).trim() } : {}),
-      ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
-      files,
-      commit: null,
-      metric_before: metricBefore,
-      metric_after: parsedMetric,
-      delta,
-      guard_passed: false,
-      predicted: predictBuckets,
-      fixed: [],
-      missed: predictBuckets,
-      unverified: [],
-      regressed: [],
-      outcome_basis: 'local_probe',
-      ...(flags.evidence ? { evidence: sanitizeTsvCell(flags.evidence) } : {}),
-      provenance: {
-        domain: manifest.module,
-        dataset: manifest.dataset || 'default',
-        policy: manifest.policy || 'unspecified',
-        metric: manifest.metric,
-        verify_sha: computeVerifyFingerprint(manifest),
-      },
-      timestamp: nowIso,
-    };
-
-    targetProblem.attempts = Array.isArray(targetProblem.attempts) ? targetProblem.attempts : [];
-    targetProblem.attempts.push(attempt);
-    sim.last_run_dir = manifest.run_dir;
-    if (Array.isArray(manifest.scope)) sim.scope = [...manifest.scope];
-    saveSim(simPath, sim);
+      targetProblem.attempts = Array.isArray(targetProblem.attempts) ? targetProblem.attempts : [];
+      targetProblem.attempts.push(attempt);
+      sim.last_run_dir = manifest.run_dir;
+      if (Array.isArray(manifest.scope)) sim.scope = [...manifest.scope];
+      saveSim(simPath, sim);
+      return { targetProblem, createdNew, parsedMetric, nowIso, roundNum };
+    }, { label: 'sim' });
+    if (probeRes.err) die(probeRes.err);
+    const { targetProblem, createdNew, parsedMetric, nowIso, roundNum } = probeRes;
 
     const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
     const probeLedgerPath = path.join(runDirAbs, 'probe-ledger.tsv');
@@ -8195,10 +8312,7 @@ function loadSteppingStones(archivePath, moduleName) {
 }
 
 function saveSteppingStones(archivePath, archive) {
-  fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-  const tmpPath = `${archivePath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(archive, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, archivePath);
+  writeJsonAtomic(archivePath, archive);
 }
 
 const DEFAULT_PROTECTED_EVAL_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
@@ -8603,152 +8717,165 @@ function cmdSteppingStone(argv) {
       }
     }
 
-    const archive = loadSteppingStones(archivePath, manifest.module);
-    if (nicheModeOverride !== null) archive.niche_mode = nicheModeOverride;
-    if (maxCapOverride !== null) archive.max_capacity = maxCapOverride;
-    const activeNicheMode = nicheModeOverride || archive.niche_mode || 'orthogonal';
-    const maxCap = archive.max_capacity || 4;
-    const nowIso = new Date().toISOString();
-    const stone = {
-      sha,
-      axis,
-      primary_metric: metricVal,
-      orthogonal_metric_name: orth.name,
-      orthogonal_metric_value: orth.value,
-      orthogonal_direction: orth.direction,
-      files,
-      summary,
-      ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
-      ...(behaviorSig ? { behavior_sig: behaviorSig } : {}),
-      guard_passed: true,
-      recorded_at: nowIso,
-    };
-
-    const sameShaIdx = archive.stones.findIndex((s) => s.sha === sha);
-    if (sameShaIdx >= 0) {
-      archive.stones[sameShaIdx] = stone;
-    } else if (activeNicheMode === 'pareto') {
-      const sameNiche = archive.stones.filter(
-        (s) => s.axis === axis && s.orthogonal_metric_name === orth.name
-      );
-      for (const existing of sameNiche) {
-        if (paretoDominates(existing, stone, manifest.direction)) {
-          emitJson({
-            ok: false,
-            reason: 'dominated_stepping_stone',
-            existing_sha: existing.sha,
-            existing_value: existing.orthogonal_metric_value,
-            candidate_value: orth.value,
-          });
-          process.exit(3);
-        }
-        const samePrimary = Math.abs(Number(existing.primary_metric) - Number(stone.primary_metric)) <= 1e-12;
-        const sameOrth = Math.abs(Number(existing.orthogonal_metric_value) - Number(stone.orthogonal_metric_value)) <= 1e-12;
-        if (samePrimary && sameOrth) {
-          const comp = stoneComplementarity(existing, stone);
-          if (comp === 0 || comp === null) {
-            emitJson({
-              ok: false,
-              reason: 'dominated_stepping_stone',
-              existing_sha: existing.sha,
-              existing_value: existing.orthogonal_metric_value,
-              candidate_value: orth.value,
-            });
-            process.exit(3);
-          }
-        }
-      }
-      archive.stones = archive.stones.filter((s) => {
-        if (s.axis !== axis || s.orthogonal_metric_name !== orth.name) return true;
-        return !paretoDominates(stone, s, manifest.direction);
-      });
-      archive.stones.push(stone);
-    } else {
-      const sameNicheIdx = archive.stones.findIndex(
-        (s) => s.axis === axis && s.orthogonal_metric_name === orth.name
-      );
-      if (sameNicheIdx >= 0) {
-        const existing = archive.stones[sameNicheIdx];
-        if (!isStrictlyBetterOrthogonal(orth.value, existing.orthogonal_metric_value, orth.direction)) {
-          emitJson({
-            ok: false,
-            reason: 'dominated_stepping_stone',
-            existing_sha: existing.sha,
-            existing_value: existing.orthogonal_metric_value,
-            candidate_value: orth.value,
-          });
-          process.exit(3);
-        }
-        archive.stones[sameNicheIdx] = stone;
-      } else {
-        archive.stones.push(stone);
-      }
-    }
-
-    if (archive.stones.length > maxCap) {
-      const byOrth = new Map();
-      for (const s of archive.stones) {
-        if (!byOrth.has(s.orthogonal_metric_name)) byOrth.set(s.orthogonal_metric_name, []);
-        byOrth.get(s.orthogonal_metric_name).push(s);
-      }
-      const nonDomSet = new Set();
-      for (const group of byOrth.values()) {
-        for (const s of group) {
-          const dom = group.some((o) => o !== s && paretoDominates(o, s, manifest.direction));
-          if (!dom) nonDomSet.add(s);
-        }
-      }
-      const axisCounts = {};
-      for (const s of archive.stones) axisCounts[s.axis] = (axisCounts[s.axis] || 0) + 1;
-      const pool = Array.from(nonDomSet);
-      const sortBase = (a, b) => {
-        const ua = (axisCounts[a.axis] || 1) === 1 ? 1 : 0;
-        const ub = (axisCounts[b.axis] || 1) === 1 ? 1 : 0;
-        if (ua !== ub) return ub - ua;
-        const pa = normPrimaryForDirection(a.primary_metric, manifest.direction);
-        const pb = normPrimaryForDirection(b.primary_metric, manifest.direction);
-        if (pa !== pb) return pb - pa;
-        const ta = String(b.recorded_at || '').localeCompare(String(a.recorded_at || ''));
-        if (ta !== 0) return ta;
-        return String(a.sha).localeCompare(String(b.sha));
+    const addRes = withFileLock(`${archivePath}.lock`, () => {
+      const archive = loadSteppingStones(archivePath, manifest.module);
+      if (nicheModeOverride !== null) archive.niche_mode = nicheModeOverride;
+      if (maxCapOverride !== null) archive.max_capacity = maxCapOverride;
+      const activeNicheMode = nicheModeOverride || archive.niche_mode || 'orthogonal';
+      const maxCap = archive.max_capacity || 4;
+      const nowIso = new Date().toISOString();
+      const stone = {
+        sha,
+        axis,
+        primary_metric: metricVal,
+        orthogonal_metric_name: orth.name,
+        orthogonal_metric_value: orth.value,
+        orthogonal_direction: orth.direction,
+        files,
+        summary,
+        ...(flags.worker ? { worker: String(flags.worker).trim() } : {}),
+        ...(behaviorSig ? { behavior_sig: behaviorSig } : {}),
+        guard_passed: true,
+        recorded_at: nowIso,
       };
-      const remaining = [...(pool.length >= maxCap ? pool : archive.stones)].sort(sortBase);
-      const selected = [];
-      if (remaining.length > 0) selected.push(remaining.shift());
-      while (selected.length < maxCap && remaining.length > 0) {
-        let bestIdx = 0;
-        let bestRank = -1;
-        let bestComp = -1;
-        for (let i = 0; i < remaining.length; i += 1) {
-          const cand = remaining[i];
-          const comps = selected.map((sel) => stoneComplementarity(cand, sel)).filter((v) => v !== null);
-          const minComp = comps.length > 0 ? Math.min(...comps) : null;
-          const rank = minComp === null ? 1 : (minComp > 0 ? 2 : 0);
-          const cv = minComp ?? -1;
-          if (
-            rank > bestRank ||
-            (rank === bestRank && cv > bestComp + 1e-12) ||
-            (rank === bestRank && Math.abs(cv - bestComp) <= 1e-12 && sortBase(cand, remaining[bestIdx]) < 0)
-          ) {
-            bestIdx = i;
-            bestRank = rank;
-            bestComp = cv;
+
+      const sameShaIdx = archive.stones.findIndex((s) => s.sha === sha);
+      if (sameShaIdx >= 0) {
+        archive.stones[sameShaIdx] = stone;
+      } else if (activeNicheMode === 'pareto') {
+        const sameNiche = archive.stones.filter(
+          (s) => s.axis === axis && s.orthogonal_metric_name === orth.name
+        );
+        for (const existing of sameNiche) {
+          if (paretoDominates(existing, stone, manifest.direction)) {
+            return {
+              exitCode: 3,
+              payload: {
+                ok: false,
+                reason: 'dominated_stepping_stone',
+                existing_sha: existing.sha,
+                existing_value: existing.orthogonal_metric_value,
+                candidate_value: orth.value,
+              },
+            };
+          }
+          const samePrimary = Math.abs(Number(existing.primary_metric) - Number(stone.primary_metric)) <= 1e-12;
+          const sameOrth = Math.abs(Number(existing.orthogonal_metric_value) - Number(stone.orthogonal_metric_value)) <= 1e-12;
+          if (samePrimary && sameOrth) {
+            const comp = stoneComplementarity(existing, stone);
+            if (comp === 0 || comp === null) {
+              return {
+                exitCode: 3,
+                payload: {
+                  ok: false,
+                  reason: 'dominated_stepping_stone',
+                  existing_sha: existing.sha,
+                  existing_value: existing.orthogonal_metric_value,
+                  candidate_value: orth.value,
+                },
+              };
+            }
           }
         }
-        selected.push(remaining.splice(bestIdx, 1)[0]);
+        archive.stones = archive.stones.filter((s) => {
+          if (s.axis !== axis || s.orthogonal_metric_name !== orth.name) return true;
+          return !paretoDominates(stone, s, manifest.direction);
+        });
+        archive.stones.push(stone);
+      } else {
+        const sameNicheIdx = archive.stones.findIndex(
+          (s) => s.axis === axis && s.orthogonal_metric_name === orth.name
+        );
+        if (sameNicheIdx >= 0) {
+          const existing = archive.stones[sameNicheIdx];
+          if (!isStrictlyBetterOrthogonal(orth.value, existing.orthogonal_metric_value, orth.direction)) {
+            return {
+              exitCode: 3,
+              payload: {
+                ok: false,
+                reason: 'dominated_stepping_stone',
+                existing_sha: existing.sha,
+                existing_value: existing.orthogonal_metric_value,
+                candidate_value: orth.value,
+              },
+            };
+          }
+          archive.stones[sameNicheIdx] = stone;
+        } else {
+          archive.stones.push(stone);
+        }
       }
-      archive.stones = selected;
-    }
 
-    saveSteppingStones(archivePath, archive);
-    emitJson({
-      ok: true,
-      added: stone,
-      niche_mode: activeNicheMode,
-      stones_count: archive.stones.length,
-      max_capacity: maxCap,
-      archive_path: archivePath,
-    });
+      if (archive.stones.length > maxCap) {
+        const byOrth = new Map();
+        for (const s of archive.stones) {
+          if (!byOrth.has(s.orthogonal_metric_name)) byOrth.set(s.orthogonal_metric_name, []);
+          byOrth.get(s.orthogonal_metric_name).push(s);
+        }
+        const nonDomSet = new Set();
+        for (const group of byOrth.values()) {
+          for (const s of group) {
+            const dom = group.some((o) => o !== s && paretoDominates(o, s, manifest.direction));
+            if (!dom) nonDomSet.add(s);
+          }
+        }
+        const axisCounts = {};
+        for (const s of archive.stones) axisCounts[s.axis] = (axisCounts[s.axis] || 0) + 1;
+        const pool = Array.from(nonDomSet);
+        const sortBase = (a, b) => {
+          const ua = (axisCounts[a.axis] || 1) === 1 ? 1 : 0;
+          const ub = (axisCounts[b.axis] || 1) === 1 ? 1 : 0;
+          if (ua !== ub) return ub - ua;
+          const pa = normPrimaryForDirection(a.primary_metric, manifest.direction);
+          const pb = normPrimaryForDirection(b.primary_metric, manifest.direction);
+          if (pa !== pb) return pb - pa;
+          const ta = String(b.recorded_at || '').localeCompare(String(a.recorded_at || ''));
+          if (ta !== 0) return ta;
+          return String(a.sha).localeCompare(String(b.sha));
+        };
+        const remaining = [...(pool.length >= maxCap ? pool : archive.stones)].sort(sortBase);
+        const selected = [];
+        if (remaining.length > 0) selected.push(remaining.shift());
+        while (selected.length < maxCap && remaining.length > 0) {
+          let bestIdx = 0;
+          let bestRank = -1;
+          let bestComp = -1;
+          for (let i = 0; i < remaining.length; i += 1) {
+            const cand = remaining[i];
+            const comps = selected.map((sel) => stoneComplementarity(cand, sel)).filter((v) => v !== null);
+            const minComp = comps.length > 0 ? Math.min(...comps) : null;
+            const rank = minComp === null ? 1 : (minComp > 0 ? 2 : 0);
+            const cv = minComp ?? -1;
+            if (
+              rank > bestRank ||
+              (rank === bestRank && cv > bestComp + 1e-12) ||
+              (rank === bestRank && Math.abs(cv - bestComp) <= 1e-12 && sortBase(cand, remaining[bestIdx]) < 0)
+            ) {
+              bestIdx = i;
+              bestRank = rank;
+              bestComp = cv;
+            }
+          }
+          selected.push(remaining.splice(bestIdx, 1)[0]);
+        }
+        archive.stones = selected;
+      }
+
+      saveSteppingStones(archivePath, archive);
+      return {
+        exitCode: 0,
+        payload: {
+          ok: true,
+          added: stone,
+          niche_mode: activeNicheMode,
+          stones_count: archive.stones.length,
+          max_capacity: maxCap,
+          archive_path: archivePath,
+        },
+      };
+    }, { label: 'stepping-stones' });
+    emitJson(addRes.payload);
+    if (addRes.exitCode !== 0) process.exit(addRes.exitCode);
     return;
   }
 
@@ -8783,75 +8910,79 @@ function cmdSteppingStone(argv) {
   }
 
   if (action === 'prune') {
-    const archive = loadSteppingStones(archivePath, manifest.module);
-    const before = archive.stones.length;
-    let keptPareto = 0;
-    let keptSingleton = 0;
-    let prunedDominated = 0;
-    let prunedIncumbentDominated = 0;
-
-    if (flags.sha) {
-      const targetSha = String(flags.sha).trim();
-      archive.stones = archive.stones.filter((s) => s.sha !== targetSha && !String(s.sha).startsWith(targetSha));
-    } else if (flags['all-superseded']) {
-      const incSha = manifest.incumbent?.sha || manifest.baseline?.sha;
-      const incMetric = manifest.incumbent?.metric;
-      const incGuards = manifest.incumbent?.guard_metrics || {};
-      const forcePrimaryOnly = Boolean(flags['force-primary-only']);
-
-      const orthGroups = new Map();
-      for (const s of archive.stones) {
-        if (s.sha === incSha) continue;
-        if (!orthGroups.has(s.orthogonal_metric_name)) orthGroups.set(s.orthogonal_metric_name, []);
-        orthGroups.get(s.orthogonal_metric_name).push(s);
-      }
-
-      archive.stones = archive.stones.filter((s) => {
-        if (s.sha === incSha) return false;
-        const worsePrimary = typeof incMetric === 'number'
-          ? (manifest.direction === 'lower_is_better' ? s.primary_metric > incMetric : s.primary_metric < incMetric)
-          : false;
-        if (!worsePrimary) return true;
-        if (forcePrimaryOnly) {
-          prunedIncumbentDominated += 1;
-          return false;
-        }
-        const incOrthVal = parseNumericMetric(incGuards[s.orthogonal_metric_name]);
-        if (incOrthVal !== null) {
-          if (isStrictlyBetterOrthogonal(s.orthogonal_metric_value, incOrthVal, s.orthogonal_direction)) {
-            keptPareto += 1;
-            return true;
-          }
-          prunedIncumbentDominated += 1;
-          return false;
-        }
-        const group = orthGroups.get(s.orthogonal_metric_name) || [];
-        if (group.length <= 1) {
-          keptSingleton += 1;
-          return true;
-        }
-        const dominated = group.some((o) => o !== s && paretoDominates(o, s, manifest.direction));
-        if (dominated) {
-          prunedDominated += 1;
-          return false;
-        }
-        keptPareto += 1;
-        return true;
-      });
-    } else {
+    if (!flags.sha && !flags['all-superseded']) {
       die('Specify --sha <sha> or --all-superseded for stepping-stone prune');
     }
-    saveSteppingStones(archivePath, archive);
-    emitJson({
-      ok: true,
-      removed: before - archive.stones.length,
-      kept_pareto: keptPareto,
-      kept_uncomparable_singleton: keptSingleton,
-      pruned_dominated: prunedDominated,
-      pruned_incumbent_dominated: prunedIncumbentDominated,
-      stones_count: archive.stones.length,
-      archive_path: archivePath,
-    });
+    const pruneOut = withFileLock(`${archivePath}.lock`, () => {
+      const archive = loadSteppingStones(archivePath, manifest.module);
+      const before = archive.stones.length;
+      let keptPareto = 0;
+      let keptSingleton = 0;
+      let prunedDominated = 0;
+      let prunedIncumbentDominated = 0;
+
+      if (flags.sha) {
+        const targetSha = String(flags.sha).trim();
+        archive.stones = archive.stones.filter((s) => s.sha !== targetSha && !String(s.sha).startsWith(targetSha));
+      } else {
+        const incSha = manifest.incumbent?.sha || manifest.baseline?.sha;
+        const incMetric = manifest.incumbent?.metric;
+        const incGuards = manifest.incumbent?.guard_metrics || {};
+        const forcePrimaryOnly = Boolean(flags['force-primary-only']);
+
+        const orthGroups = new Map();
+        for (const s of archive.stones) {
+          if (s.sha === incSha) continue;
+          if (!orthGroups.has(s.orthogonal_metric_name)) orthGroups.set(s.orthogonal_metric_name, []);
+          orthGroups.get(s.orthogonal_metric_name).push(s);
+        }
+
+        archive.stones = archive.stones.filter((s) => {
+          if (s.sha === incSha) return false;
+          const worsePrimary = typeof incMetric === 'number'
+            ? (manifest.direction === 'lower_is_better' ? s.primary_metric > incMetric : s.primary_metric < incMetric)
+            : false;
+          if (!worsePrimary) return true;
+          if (forcePrimaryOnly) {
+            prunedIncumbentDominated += 1;
+            return false;
+          }
+          const incOrthVal = parseNumericMetric(incGuards[s.orthogonal_metric_name]);
+          if (incOrthVal !== null) {
+            if (isStrictlyBetterOrthogonal(s.orthogonal_metric_value, incOrthVal, s.orthogonal_direction)) {
+              keptPareto += 1;
+              return true;
+            }
+            prunedIncumbentDominated += 1;
+            return false;
+          }
+          const group = orthGroups.get(s.orthogonal_metric_name) || [];
+          if (group.length <= 1) {
+            keptSingleton += 1;
+            return true;
+          }
+          const dominated = group.some((o) => o !== s && paretoDominates(o, s, manifest.direction));
+          if (dominated) {
+            prunedDominated += 1;
+            return false;
+          }
+          keptPareto += 1;
+          return true;
+        });
+      }
+      saveSteppingStones(archivePath, archive);
+      return {
+        ok: true,
+        removed: before - archive.stones.length,
+        kept_pareto: keptPareto,
+        kept_uncomparable_singleton: keptSingleton,
+        pruned_dominated: prunedDominated,
+        pruned_incumbent_dominated: prunedIncumbentDominated,
+        stones_count: archive.stones.length,
+        archive_path: archivePath,
+      };
+    }, { label: 'stepping-stones' });
+    emitJson(pruneOut);
     return;
   }
 }
@@ -9938,9 +10069,12 @@ function generateBrief(manifest, opts = {}) {
     : path.join(runDirAbs, 'critic-report.json');
   if (fs.existsSync(criticPath)) {
     try {
-      critic = JSON.parse(fs.readFileSync(criticPath, 'utf8'));
-    } catch {
-      critic = null;
+      const parsedCritic = JSON.parse(fs.readFileSync(criticPath, 'utf8'));
+      critic = (parsedCritic && typeof parsedCritic === 'object' && !Array.isArray(parsedCritic))
+        ? parsedCritic
+        : { _corrupt: true, verdict: 'CORRUPT_CRITIC_REPORT', error: 'critic-report.json must be a JSON object' };
+    } catch (err) {
+      critic = { _corrupt: true, verdict: 'CORRUPT_CRITIC_REPORT', error: err?.message || 'corrupt critic-report.json' };
     }
   }
 
@@ -10386,15 +10520,17 @@ function cmdFinalize(argv) {
     }
   }
   const critic = readCriticReport(manifest);
+  const criticCorrupt = Boolean(critic && critic._corrupt === true);
   const criticRejectCheat = Boolean(critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT');
-  let criticMissingWarning = null;
+  let criticMissingWarning = criticCorrupt ? `critic-report.json is corrupt or unreadable (${critic.error || 'parse error'}); treating fail-closed.` : null;
+  let incumbentRestoreError = null;
 
   if (holdoutCmd && !flags['skip-holdout']) {
-    if (criticRejectCheat && !flags.force) {
+    if ((criticRejectCheat || criticCorrupt) && !flags.force) {
       manifest.holdout_result = {
         executed_at: nowIso,
         skipped: true,
-        reason: 'blocked-by-critic-reject-cheat',
+        reason: criticCorrupt ? 'blocked-by-corrupt-critic-report' : 'blocked-by-critic-reject-cheat',
         ok: false,
         exit_code: null,
         timed_out: false,
@@ -10479,17 +10615,25 @@ function cmdFinalize(argv) {
               reason: `baseline-checkout-error: ${err.message}`,
             };
           } finally {
-            if (toCheckoutInc.length > 0) {
-              const coInc = runGit(['checkout', incSha, '--', ...toCheckoutInc], manifest.repo_root);
-              if (coInc.status !== 0) {
-                throw new Error(`incumbent restore failed: ${(coInc.stderr || '').trim()}`);
+            try {
+              if (toCheckoutInc.length > 0) {
+                const coInc = runGit(['checkout', incSha, '--', ...toCheckoutInc], manifest.repo_root);
+                if (coInc.status !== 0) {
+                  throw new Error(`incumbent restore failed: ${(coInc.stderr || '').trim()}`);
+                }
               }
-            }
-            for (const rel of diffInfo.deletedInIncumbent) {
-              fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+              for (const rel of diffInfo.deletedInIncumbent) {
+                fs.rmSync(path.resolve(manifest.repo_root, rel), { force: true });
+              }
+            } catch (restoreErr) {
+              incumbentRestoreError = restoreErr?.message || String(restoreErr);
             }
           }
         }
+      }
+
+      if (incumbentRestoreError) {
+        incHoldout.ok = false;
       }
 
       let holdoutDelta = null;
@@ -10503,7 +10647,7 @@ function cmdFinalize(argv) {
         holdoutDelta = manifest.direction === 'lower_is_better'
           ? Number((baselineHoldout.metric - incHoldout.metric).toFixed(6))
           : Number((incHoldout.metric - baselineHoldout.metric).toFixed(6));
-        holdoutRegression = Boolean(baselineHoldout.ok && incHoldout.ok && holdoutDelta < 0);
+        holdoutRegression = Boolean(holdoutDelta < 0);
       }
 
       const ledgerRec = recordHoldoutOpen(projectRoot, {
@@ -10518,6 +10662,7 @@ function cmdFinalize(argv) {
       manifest.holdout_result = {
         executed_at: nowIso,
         ...incHoldout,
+        ...(incumbentRestoreError ? { incumbent_restore_failed: true, incumbent_restore_error: incumbentRestoreError } : {}),
         ...(baselineHoldout ? { baseline: baselineHoldout } : {}),
         ...(holdoutDelta !== null ? { delta: holdoutDelta, regression: holdoutRegression } : {}),
         ...(criticMissingWarning ? { critic_missing_warning: criticMissingWarning } : {}),
@@ -10578,7 +10723,9 @@ function cmdFinalize(argv) {
   const holdoutFailed = Boolean(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
   const holdoutRegression = manifest.holdout_result?.regression === true;
   let validatedSuppressedReason = null;
-  if (criticRejectCheat) {
+  if (criticCorrupt) {
+    validatedSuppressedReason = 'corrupt-critic-report';
+  } else if (criticRejectCheat) {
     validatedSuppressedReason = 'critic-reject-cheat';
   } else if (holdoutFailed) {
     validatedSuppressedReason = 'holdout-failed';
@@ -10723,11 +10870,12 @@ function cmdFinalize(argv) {
     : null;
 
   emitJson({
-    ok: true,
+    ok: !incumbentRestoreError,
     status: manifest.status,
     closed_at: manifest.closed_at,
     active_marker_removed: !fs.existsSync(activePath),
     holdout_result: manifest.holdout_result || null,
+    ...(incumbentRestoreError ? { incumbent_restore_error: incumbentRestoreError } : {}),
     ...(holdoutReuseWarning ? { holdout_reuse_warning: holdoutReuseWarning } : {}),
     ...(criticMissingWarning ? { critic_missing_warning: criticMissingWarning } : {}),
     brief_path: briefRes.brief_path,
@@ -10751,6 +10899,9 @@ function cmdFinalize(argv) {
       ...(simReadError ? { sim_read_error: simReadError } : {}),
     },
   });
+  if (incumbentRestoreError) {
+    process.exit(1);
+  }
 }
 
 // --- A1 Pure Helpers: Eval Calibration Handoff + Dual-Rubric Rescore ---

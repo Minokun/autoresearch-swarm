@@ -587,6 +587,13 @@ DW21_W=$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s",
 assert_contains '"decision":"block"' "$DW21_W" "devin eval-guard blocks write to LEARNINGS.utility.json"
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node scripts/learnings.mjs feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1")" "devin eval-guard blocks learnings.mjs feedback"
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node scripts/learnings.mjs consolidate autoresearch/LEARNINGS.md --apply")" "devin eval-guard blocks learnings.mjs consolidate --apply"
+# SF-12: Devin canonical CLI flag inspection
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" stepping-stone add --manifest autoresearch/rsi-dw21/rsi-manifest.json --diagnostics holdout/sealed.json --sha abc --metric 1 --orthogonal-metric r=1:higher_is_better --axis a --summary s --guard-passed true")" "SF-12: devin blocks canonical rsi-gate --diagnostics holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" brief --manifest autoresearch/rsi-dw21/rsi-manifest.json --out holdout/out.md")" "SF-12: devin blocks canonical rsi-gate --out holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/learnings.mjs\" feedback autoresearch/LEARNINGS.md --events-json holdout/ev.json")" "SF-12: devin blocks canonical learnings --events-json holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/hist.tsv")" "SF-12: devin blocks canonical fork-select --guided-history holdout"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=true")" "SF-12: devin blocks canonical learnings consolidate --apply=true"
+assert_eq '{}' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=false")" "SF-12: devin allows canonical learnings consolidate --apply=false"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

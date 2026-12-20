@@ -5,10 +5,12 @@
  * Zero external dependencies. Fails open on unexpected errors.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_PROTECTED_RE =
   /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
@@ -1268,11 +1270,17 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     }
   }
 
+  const inferredOriginRoot =
+    originRepoRoot ||
+    (wtCtx && wtCtx.isLinkedWorktree && wtCtx.worktreeRoot === manifestRepoRoot
+      ? wtCtx.originRepoRoot
+      : null);
+
   const wtMatchesOrigin = Boolean(
     wtCtx &&
       wtCtx.isLinkedWorktree &&
       (wtCtx.originRepoRoot === manifestRepoRoot ||
-        (originRepoRoot && wtCtx.originRepoRoot === originRepoRoot))
+        (inferredOriginRoot && wtCtx.originRepoRoot === inferredOriginRoot))
   );
 
   // Check linked worktree root before manifestRepoRoot because swarm worktrees
@@ -1282,8 +1290,8 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     effectiveRoot = wtCtx.worktreeRoot;
   } else if (isInsideDir(absTarget, manifestRepoRoot)) {
     effectiveRoot = manifestRepoRoot;
-  } else if (originRepoRoot && isInsideDir(absTarget, originRepoRoot)) {
-    effectiveRoot = originRepoRoot;
+  } else if (inferredOriginRoot && isInsideDir(absTarget, inferredOriginRoot)) {
+    effectiveRoot = inferredOriginRoot;
   } else {
     return { decision: 'allow' };
   }
@@ -1302,8 +1310,8 @@ function checkRsiManifestGuard(activeDir, cwd, mode, targetPath) {
     relTarget === 'autoresearch/sim' || relTarget.startsWith('autoresearch/sim/');
   const isHoldoutLedger =
     relTarget === 'autoresearch/holdout-ledger.json' ||
-    (originRepoRoot && absTarget === path.join(originRepoRoot, 'autoresearch', 'holdout-ledger.json'));
-  const utilityRoots = [effectiveRoot, manifestRepoRoot, originRepoRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
+    (inferredOriginRoot && absTarget === path.join(inferredOriginRoot, 'autoresearch', 'holdout-ledger.json'));
+  const utilityRoots = [effectiveRoot, manifestRepoRoot, inferredOriginRoot, wtMatchesOrigin ? wtCtx.originRepoRoot : null].filter(Boolean);
   const isUtilitySidecar = utilityRoots.some((rootDir) => {
     const r = toPosix(path.relative(rootDir, absTarget));
     return r === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(r);
@@ -2320,6 +2328,169 @@ function handleGitDsh(activeDir, cwd, words, manifest, ctx = {}) {
   return worstDecision(results);
 }
 
+const DSH_CORE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DSH_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
+const DSH_CLI_BOOLEAN_FLAGS = {
+  'rsi-gate.mjs': new Set([
+    'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
+    'force', 'force-eval', 'skip-holdout', 'skip-baseline-holdout', 'publish-sim',
+    'ack-degraded-holdout',
+    'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
+    'all', 'all-superseded', 'force-primary-only', 'force-order',
+    'bootstrap-ci', 'summary', 'pretty', 'help',
+  ]),
+  'swarm-ctl.mjs': new Set([
+    'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
+    'invalidate-repairs', 'skip-repair-cleanup',
+  ]),
+  'learnings.mjs': new Set([
+    'resolve-origin', 'apply', 'pin', 'prune', 'pretty', 'help',
+  ]),
+  'fork-select.mjs': new Set([
+    'shared-resource', 'help',
+  ]),
+};
+let dshCanonicalCliRegistry = null;
+
+function getDshCanonicalCliRegistry() {
+  if (dshCanonicalCliRegistry) return dshCanonicalCliRegistry;
+  const byName = {};
+  const relDirs = [
+    '../skills/autoresearch/scripts',
+    '../../skills/autoresearch/scripts',
+    '../../../scripts',
+    '../../scripts',
+  ];
+  for (const cliName of DSH_CANONICAL_CLI_NAMES) {
+    const paths = new Set();
+    const hashes = new Set();
+    for (const relDir of relDirs) {
+      const candidate = path.resolve(DSH_CORE_DIR, relDir, cliName);
+      if (fs.existsSync(candidate)) {
+        paths.add(realpathSafe(candidate));
+        try {
+          hashes.add(crypto.createHash('sha256').update(fs.readFileSync(candidate)).digest('hex'));
+        } catch { /* ignore */ }
+      }
+    }
+    byName[cliName] = { paths, hashes };
+  }
+  dshCanonicalCliRegistry = byName;
+  return byName;
+}
+
+function resolveDshCanonicalCliName(cwd, scriptTok) {
+  if (!scriptTok || scriptTok.startsWith('-')) return null;
+  const base = path.basename(scriptTok);
+  if (!DSH_CANONICAL_CLI_NAMES.includes(base)) return null;
+  const registry = getDshCanonicalCliRegistry()[base];
+  if (!registry) return null;
+  const absTarget = path.isAbsolute(scriptTok) ? realpathSafe(scriptTok) : realpathSafe(path.resolve(cwd, scriptTok));
+  if (registry.paths.has(absTarget)) return base;
+  if (!fs.existsSync(absTarget)) return null;
+  try {
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
+    if (registry.hashes.has(hash)) return base;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, aliasDepth) {
+  const results = [];
+  const boolFlags = DSH_CLI_BOOLEAN_FLAGS[cliName] || new Set();
+  const subcommand = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : '';
+  const hasForce = cliArgs.includes('--force');
+  const positional = [];
+  let endOfOpts = false;
+
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (!endOfOpts && arg === '--') {
+      endOfOpts = true;
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const flagName = eq !== -1 ? arg.slice(2, eq) : arg.slice(2);
+      if (boolFlags.has(flagName) && eq === -1) continue;
+      const val = eq !== -1 ? arg.slice(eq + 1) : (i + 1 < cliArgs.length ? cliArgs[++i] : '');
+      if (cliName === 'rsi-gate.mjs') {
+        if (flagName === 'out' || flagName === 'sync-to') {
+          results.push(checkBashWrite(activeDir, cwd, val));
+        } else if (flagName === 'diagnostics' || flagName === 'record-select') {
+          results.push(checkBashRead(activeDir, cwd, val));
+        } else if (flagName === 'holdout-cmd' && val) {
+          if (
+            subcommand === 'finalize' &&
+            manifest &&
+            manifest.holdout_cmd &&
+            val.trim() !== String(manifest.holdout_cmd).trim() &&
+            !hasForce
+          ) {
+            return {
+              decision: 'deny',
+              reason: 'Autoresearch RSI holdout-cmd-guard: cannot override pinned manifest.holdout_cmd in finalize without --force.',
+            };
+          }
+          results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
+        }
+      } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
+        results.push(checkBashRead(activeDir, cwd, val));
+      }
+      continue;
+    }
+    if (!endOfOpts && arg.startsWith('-') && arg.length > 1) continue;
+    positional.push(arg);
+  }
+
+  if (cliName === 'learnings.mjs') {
+    let hasApplyFlag = false;
+    for (let j = 0; j < cliArgs.length; j += 1) {
+      const tok = cliArgs[j];
+      if (tok === '--') break;
+      if (tok === '--events-json' && j + 1 < cliArgs.length) {
+        results.push(checkBashRead(activeDir, cwd, cliArgs[j + 1]));
+        j += 1;
+      } else if (tok.startsWith('--events-json=')) {
+        results.push(checkBashRead(activeDir, cwd, tok.slice('--events-json='.length)));
+      } else if (tok === '--apply') {
+        hasApplyFlag = true;
+      } else if (tok.startsWith('--apply=')) {
+        const av = tok.slice('--apply='.length);
+        hasApplyFlag = av === 'true' || av === '1';
+      }
+    }
+    const targetPos = subcommand ? positional.slice(1) : positional;
+    for (const p of targetPos) {
+      results.push(checkBashRead(activeDir, cwd, p));
+    }
+    if (subcommand === 'feedback' || (subcommand === 'consolidate' && hasApplyFlag)) {
+      results.push({
+        decision: 'ask',
+        reason: "Autoresearch eval-guard: 'learnings.mjs feedback' / 'consolidate --apply' mutates LEARNINGS utility/content state and requires operator confirmation.",
+      });
+    }
+  }
+
+  if (cliName === 'fork-select.mjs') {
+    const targetPos = subcommand ? positional.slice(1) : positional;
+    for (const p of targetPos) {
+      results.push(checkBashRead(activeDir, cwd, p));
+    }
+  }
+
+  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
+    results.push({
+      decision: 'ask',
+      reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
+    });
+  }
+
+  return worstDecision(results);
+}
+
 function evaluateBashCommand(activeDir, cwd, command, aliasDepth = 0) {
   if (aliasDepth >= 8) {
     return { decision: 'deny', reason: 'Autoresearch eval-guard: git shell alias recursion exceeded depth cap.' };
@@ -2448,6 +2619,29 @@ function evaluateBashCommand(activeDir, cwd, command, aliasDepth = 0) {
     }
 
     if (['node', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl'].includes(exe)) {
+      if (exe === 'node') {
+        let safeForCanonical = true;
+        let scriptIdx = -1;
+        for (let i = 0; i < args.length; i += 1) {
+          const tok = args[i];
+          if (tok === '--') { scriptIdx = i + 1; break; }
+          if (!tok.startsWith('-')) { scriptIdx = i; break; }
+          const opt = tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok;
+          if (['--no-warnings', '--no-deprecation', '--trace-warnings', '--enable-source-maps'].includes(opt)) continue;
+          if (opt === '--conditions') { if (!tok.includes('=')) i += 1; continue; }
+          safeForCanonical = false;
+          if (['-e', '--eval', '-p', '--print', '-r', '--require', '--import', '--loader', '--experimental-loader'].includes(opt) && !tok.includes('=')) {
+            i += 1;
+          }
+        }
+        if (safeForCanonical && scriptIdx >= 0 && scriptIdx < args.length) {
+          const cliName = resolveDshCanonicalCliName(cwd, args[scriptIdx]);
+          if (cliName) {
+            results.push(handleDshCanonicalCli(activeDir, cwd, manifest, cliName, args.slice(scriptIdx + 1), aliasDepth));
+            continue;
+          }
+        }
+      }
       const inPlace = (exe === 'perl' || exe === 'ruby') && args.some((a) => /^-([^-]*i)/.test(a));
       const inlineCodes = [];
       const restArgs = [];

@@ -174,26 +174,75 @@ function lockFilePathFor(targetPath) {
   return path.join(os.tmpdir(), `ar-learnings-${hash}.lock`);
 }
 
-function isLockStale(lockPath) {
+function readLockMeta(lockPath) {
+  let stat;
   try {
-    const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
-      return true;
+    stat = fs.statSync(lockPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  let token = null;
+  let stale = Date.now() - stat.mtimeMs > STALE_LOCK_MS;
+  try {
+    const payload = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (payload && typeof payload.token === 'string') token = payload.token;
+    if (payload && Number.isFinite(payload.timestamp) && Date.now() - payload.timestamp > STALE_LOCK_MS) {
+      stale = true;
     }
-    try {
-      const payload = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (payload && Number.isFinite(payload.timestamp) && Date.now() - payload.timestamp > STALE_LOCK_MS) {
-        return true;
+  } catch {
+    // Ignore malformed payload while mtime is still fresh.
+  }
+  return { ino: stat.ino, mtimeMs: stat.mtimeMs, token, stale };
+}
+
+function isLockStale(lockPath) {
+  const meta = readLockMeta(lockPath);
+  return meta ? meta.stale : null;
+}
+
+function reclaimStaleLockAtomic(lockPath, snapshot) {
+  const reclaimPath = `${lockPath}.reclaim.lock`;
+  let acquired = false;
+  try {
+    const fd = fs.openSync(reclaimPath, 'wx');
+    fs.closeSync(fd);
+    acquired = true;
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      try {
+        const rst = fs.statSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs > 5000) {
+          fs.unlinkSync(reclaimPath);
+        }
+      } catch {
+        // Ignore cleanup races.
       }
-    } catch {
-      // Ignore malformed payload while mtime is still fresh.
     }
     return false;
-  } catch (err) {
-    if (err.code === 'ENOENT') {
-      return null;
+  }
+  try {
+    const current = readLockMeta(lockPath);
+    if (!current || !current.stale) return false;
+    const sameHolder = snapshot.token && current.token
+      ? snapshot.token === current.token
+      : (snapshot.ino === current.ino && snapshot.mtimeMs === current.mtimeMs);
+    if (!sameHolder) return false;
+    try {
+      fs.unlinkSync(lockPath);
+      return true;
+    } catch (unlinkErr) {
+      if (unlinkErr.code !== 'ENOENT') throw unlinkErr;
+      return false;
     }
-    throw err;
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(reclaimPath);
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
   }
 }
 
@@ -225,16 +274,12 @@ async function withLock(targetPath, fn) {
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
 
-      const stale = isLockStale(lockPath);
-      if (stale === null) {
+      const meta = readLockMeta(lockPath);
+      if (meta === null) {
         continue;
       }
-      if (stale) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch (unlinkErr) {
-          if (unlinkErr.code !== 'ENOENT') throw unlinkErr;
-        }
+      if (meta.stale) {
+        reclaimStaleLockAtomic(lockPath, meta);
         continue;
       }
 
