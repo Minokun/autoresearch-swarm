@@ -636,5 +636,15 @@ assert_contains '"deny"' "$CW21_W" "codex eval-guard denies write to LEARNINGS.u
 CW21_FB=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/learnings.mjs\\\" feedback autoresearch/LEARNINGS.md --id L-001 --outcome shown --event-id e1\"}}" "$CODEX_W21")
 assert_contains '"ask"' "$CW21_FB" "codex eval-guard gates learnings.mjs feedback with ask"
 
+# Wave 3: Codex eval-guard denies probe results / pareto-frontier writes, asks on pareto promote, denies holdout probe cmd
+CW3_P=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"file_path\":\"$CODEX_W21/autoresearch/rsi-cw21/probes/p1.result.json\",\"content\":\"{}\"}}" "$CODEX_W21")
+CW3_PF=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"file_path\":\"$CODEX_W21/autoresearch/rsi-cw21/pareto-frontier.json\",\"content\":\"{}\"}}" "$CODEX_W21")
+CW3_PR=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" pareto promote --manifest autoresearch/rsi-cw21/rsi-manifest.json --sha abcdef123456\"}}" "$CODEX_W21")
+CW3_CMD=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" probe run --manifest autoresearch/rsi-cw21/rsi-manifest.json --name p1 --cmd \\\"cat holdout/sealed.json\\\"\"}}" "$CODEX_W21")
+assert_contains '"deny"' "$CW3_P" "Wave 3: codex denies write to probes/p1.result.json"
+assert_contains '"deny"' "$CW3_PF" "Wave 3: codex denies write to pareto-frontier.json"
+assert_contains '"ask"' "$CW3_PR" "Wave 3: codex asks on pareto promote"
+assert_contains '"deny"' "$CW3_CMD" "Wave 3: codex denies probe run --cmd reading holdout"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

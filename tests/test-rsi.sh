@@ -4229,5 +4229,78 @@ printf '{broken-registry' > "$R_SF/autoresearch/.worktree-runs.json"
 (cd "$R_SF" && git worktree remove -f "$R_SF/.wt-sf1" >/dev/null 2>&1 || true)
 rm -rf "$R_SF"
 
+# 32) Wave 3B: Isolated runtime probes (<run_dir>/probes/)
+R_W3=$(mktemp -d)
+mkdir -p "$R_W3/src" "$R_W3/eval" "$R_W3/holdout"
+printf '{"score":0.50,"lat":100}\n' > "$R_W3/src/mod.json"
+printf '{"secret":true}\n' > "$R_W3/holdout/sealed.json"
+printf 'import fs from "node:fs"; const d=JSON.parse(fs.readFileSync("src/mod.json","utf8")); console.log(JSON.stringify({metric:d.score,objectives:{score:d.score,latency_ms:d.lat},guard_passed:true}));\n' > "$R_W3/eval/verify_pareto.mjs"
+(cd "$R_W3" && git init -b main -q && git config user.name test && git config user.email t@t && git add -A && git commit -qm init)
+(cd "$R_W3" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w3p --goal "w3 probes" --scope "src/**" --metric score --direction higher_is_better --verify "node eval/verify_pareto.mjs" --holdout "holdout/**" --no-fork >/dev/null)
+(cd "$R_W3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w3p/rsi-manifest.json --baseline >/dev/null)
+
+PR_OK=$(cd "$R_W3" && node "$RSI_GATE" probe run --manifest autoresearch/rsi-w3p/rsi-manifest.json --name check-score --cmd "node -e 'console.log(JSON.stringify({summary:\"score=0.50\",metric:0.50}))'" --axis diag)
+PR_DENY=$(cd "$R_W3" && node "$RSI_GATE" probe run --manifest autoresearch/rsi-w3p/rsi-manifest.json --name bad-holdout --cmd "cat holdout/sealed.json" 2>&1 || true)
+PR_DIRTY=$(cd "$R_W3" && node "$RSI_GATE" probe run --manifest autoresearch/rsi-w3p/rsi-manifest.json --name dirty-p --cmd "node -e 'require(\"fs\").writeFileSync(\"src/mod.json\",\"{}\")'" 2>&1 || true)
+(cd "$R_W3" && git checkout -- src/mod.json)
+PR_LIST=$(cd "$R_W3" && node "$RSI_GATE" probe list --manifest autoresearch/rsi-w3p/rsi-manifest.json)
+PR_DIGEST=$(cd "$R_W3" && node "$RSI_GATE" probe digest --manifest autoresearch/rsi-w3p/rsi-manifest.json)
+CP_W3P=$(cd "$R_W3" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-w3p/rsi-manifest.json)
+node -e '
+const ok = JSON.parse(process.argv[1]);
+const deny = JSON.parse(process.argv[2]);
+const dirty = JSON.parse(process.argv[3]);
+const list = JSON.parse(process.argv[4]);
+const digest = process.argv[5];
+const cp = JSON.parse(process.argv[6]);
+if (!ok.ok || ok.status !== "ok") process.exit(1);
+if (deny.ok !== false || deny.reason !== "probe_cmd_denied") process.exit(2);
+if (dirty.ok !== false || dirty.status !== "probe-dirty-rejected") process.exit(3);
+if (list.probes_count !== 2 || !digest.includes("check-score")) process.exit(4);
+if (!cp.probes_excerpt || !cp.probes_excerpt.includes("check-score")) process.exit(5);
+' "$PR_OK" "$PR_DENY" "$PR_DIRTY" "$PR_LIST" "$PR_DIGEST" "$CP_W3P" \
+  && pass "32a: Wave 3B isolated probes execute cleanly, deny holdout cmds, reject dirty mutations, and feed critic-packet" \
+  || fail "32a failed ($PR_OK | $PR_DENY | $PR_DIRTY | $PR_LIST)"
+
+# 33) Wave 3C: Native --objective pareto + tradeoff ref + dominated discard + promote + fork-select select-pareto
+(cd "$R_W3" && node "$RSI_GATE" init --run-dir autoresearch/rsi-w3par --goal "w3 pareto" --scope "src/**" --metric score --direction higher_is_better --objective pareto --pareto-metric latency_ms:lower_is_better --verify "node eval/verify_pareto.mjs" --no-fork >/dev/null)
+(cd "$R_W3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w3par/rsi-manifest.json --baseline >/dev/null)
+# Trade-off: lower score (0.45) but much better latency (40ms < 100ms) => pareto-tradeoff, HEAD stays at baseline
+BASE_PAR_HEAD=$(cd "$R_W3" && git rev-parse HEAD)
+printf '{"score":0.45,"lat":40}\n' > "$R_W3/src/mod.json"
+EV_TR=$(cd "$R_W3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w3par/rsi-manifest.json --iteration 1 --axis perf --description "fast tradeoff")
+AFTER_TR_HEAD=$(cd "$R_W3" && git rev-parse HEAD)
+# Dominated: worse score (0.40) and worse latency (120ms) => discard
+printf '{"score":0.40,"lat":120}\n' > "$R_W3/src/mod.json"
+EV_DOM=$(cd "$R_W3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w3par/rsi-manifest.json --iteration 2 --axis bad --description "dominated")
+# Primary win: better score (0.70) and better latency (90ms < 100ms) => keep (advances incumbent, keeps tradeoff point)
+printf '{"score":0.70,"lat":90}\n' > "$R_W3/src/mod.json"
+EV_WIN=$(cd "$R_W3" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-w3par/rsi-manifest.json --iteration 3 --axis acc --description "win")
+PAR_LIST=$(cd "$R_W3" && node "$RSI_GATE" pareto list --manifest autoresearch/rsi-w3par/rsi-manifest.json)
+CP_PAR=$(cd "$R_W3" && node "$RSI_GATE" critic-packet --manifest autoresearch/rsi-w3par/rsi-manifest.json)
+TR_SHA=$(node -e 'console.log(JSON.parse(process.argv[1]).pareto_sha)' "$EV_TR")
+PAR_PROM=$(cd "$R_W3" && node "$RSI_GATE" pareto promote --manifest autoresearch/rsi-w3par/rsi-manifest.json --sha "${TR_SHA:0:12}")
+printf '[{"branch_id":"b1","objectives":{"score":0.70,"latency_ms":90}},{"branch_id":"b2","objectives":{"score":0.45,"latency_ms":40}},{"branch_id":"b3","objectives":{"score":0.40,"latency_ms":120}}]\n' > "$R_W3/par_res.json"
+FS_PAR=$(cd "$R_W3" && node "$REPO_ROOT/scripts/fork-select.mjs" select-pareto par_res.json --objectives score:higher_is_better,latency_ms:lower_is_better)
+node -e '
+const tr = JSON.parse(process.argv[1]);
+const dom = JSON.parse(process.argv[2]);
+const win = JSON.parse(process.argv[3]);
+const list = JSON.parse(process.argv[4]);
+const cp = JSON.parse(process.argv[5]);
+const prom = JSON.parse(process.argv[6]);
+const fsp = JSON.parse(process.argv[7]);
+const baseH = process.argv[8], afterTrH = process.argv[9];
+if (tr.status !== "pareto-tradeoff" || !tr.accepted_pareto || !tr.pareto_ref || baseH !== afterTrH) process.exit(1);
+if (dom.status !== "discard" || dom.pareto_status !== "dominated") process.exit(2);
+if (win.status !== "keep" || win.pareto?.status !== "keep") process.exit(3);
+if (list.frontier_size !== 2 || !list.knee || !cp.pareto_frontier_excerpt) process.exit(4);
+if (!prom.ok || prom.promoted_sha !== tr.pareto_sha) process.exit(5);
+if (!fsp.ok || fsp.non_dominated.length !== 2 || fsp.dominated.length !== 1 || !fsp.knee) process.exit(6);
+' "$EV_TR" "$EV_DOM" "$EV_WIN" "$PAR_LIST" "$CP_PAR" "$PAR_PROM" "$FS_PAR" "$BASE_PAR_HEAD" "$AFTER_TR_HEAD" \
+  && pass "33a: Wave 3C native pareto mode handles tradeoff refs, dominated discard, incumbent advance, promote, critic excerpt, and fork-select select-pareto" \
+  || fail "33a failed ($EV_TR | $EV_DOM | $EV_WIN | $PAR_LIST | $PAR_PROM | $FS_PAR)"
+rm -rf "$R_W3"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

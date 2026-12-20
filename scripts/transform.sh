@@ -164,6 +164,10 @@ sync_runtime_helpers() {
       cp "$REPO_ROOT/scripts/$helper" "$dst/scripts/$helper"
       chmod +x "$dst/scripts/$helper"
     done
+    if [[ -d "$REPO_ROOT/scripts/rsi-lib" ]]; then
+      rm -rf "$dst/scripts/rsi-lib"
+      cp -R "$REPO_ROOT/scripts/rsi-lib" "$dst/scripts/rsi-lib"
+    fi
   done
 
   printf 'Runtime: synced canonical helpers to all skill distributions\n'

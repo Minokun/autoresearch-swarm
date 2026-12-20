@@ -42,7 +42,8 @@ const CONTROL_PLANE_FILES = new Set([
   'regret-streaks.json',
   'eval-amendments.json',
   'guard-margins.jsonl',
-  'guard-margin-drift.json'
+  'guard-margin-drift.json',
+  'pareto-frontier.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -63,8 +64,13 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'regret-streaks.json',
   'eval-amendments.json',
   'guard-margins.jsonl',
-  'guard-margin-drift.json'
+  'guard-margin-drift.json',
+  'pareto-frontier.json'
 ]);
+
+function isProbeResultRel(rel) {
+  return /^probes\/(?:index\.json|[^/]+\.result\.json)$/i.test(toPosix(rel));
+}
 
 function toPosix(p) {
   return String(p || '')
@@ -216,7 +222,7 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   if (isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
     const relInActive = toPosix(path.relative(absActiveDir, absTarget));
-    if (isWrite && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive))) {
+    if (isWrite && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive) || isProbeResultRel(relInActive))) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relInActive || base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`
@@ -306,7 +312,7 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
     const relInRun = relTarget === runDirRel ? '' : relTarget.slice(runDirRel.length + 1);
-    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun)) {
+    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun) || isProbeResultRel(relInRun)) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`
@@ -361,7 +367,7 @@ function checkRsiManifestGuard(activeDir, cwd, modeOrToolName, targetPath) {
   if (sibWriteMatch) {
     const base = path.posix.basename(relTarget);
     const sibRel = relTarget.slice(sibWriteMatch[0].length);
-    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel)) {
+    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel) || isProbeResultRel(sibRel)) {
       return {
         decision: 'deny',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited.`

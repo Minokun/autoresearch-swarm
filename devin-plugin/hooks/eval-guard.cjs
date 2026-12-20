@@ -43,7 +43,8 @@ const CONTROL_PLANE_FILES = new Set([
   'regret-streaks.json',
   'eval-amendments.json',
   'guard-margins.jsonl',
-  'guard-margin-drift.json'
+  'guard-margin-drift.json',
+  'pareto-frontier.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -64,8 +65,13 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'regret-streaks.json',
   'eval-amendments.json',
   'guard-margins.jsonl',
-  'guard-margin-drift.json'
+  'guard-margin-drift.json',
+  'pareto-frontier.json'
 ]);
+
+function isProbeResultRel(rel) {
+  return /^probes\/(?:index\.json|[^/]+\.result\.json)$/i.test(toPosix(rel));
+}
 const SHELL_TOOLS = new Set(['exec']);
 const READ_TOOLS = new Set(['read', 'notebook_read', 'grep', 'glob', 'find_file_by_name']);
 const WRITE_TOOLS = new Set(['write', 'edit', 'notebook_edit', 'apply_patch']);
@@ -1092,8 +1098,11 @@ function isPathLike(cand, cwd, manifest) {
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
   if (pos.includes('sync-incumbent')) return true;
-  const idx = pos.indexOf('amend');
-  return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
+  const amendIdx = pos.indexOf('amend');
+  if (amendIdx !== -1 && pos.indexOf('apply', amendIdx + 1) !== -1) return true;
+  const paretoIdx = pos.indexOf('pareto');
+  if (paretoIdx !== -1 && pos[paretoIdx + 1] === 'promote') return true;
+  return false;
 }
 
 function simplePositionalArgs(args) {
@@ -1355,7 +1364,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   if (isInsideDir(absTarget, absActiveDir)) {
     const base = path.basename(absTarget);
     const relInActive = toPosix(path.relative(absActiveDir, absTarget));
-    if (WRITE_TOOLS.has(toolName) && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive))) {
+    if (WRITE_TOOLS.has(toolName) && (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInActive) || isProbeResultRel(relInActive))) {
       return {
         action: 'block',
         reason: `Autoresearch RSI control-plane guard: '${relInActive || base}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
@@ -1445,7 +1454,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   if (runDirRel && (relTarget === runDirRel || relTarget.startsWith(runDirRel + '/'))) {
     const base = path.posix.basename(relTarget);
     const relInRun = relTarget === runDirRel ? '' : relTarget.slice(runDirRel.length + 1);
-    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun)) {
+    if (CONTROL_PLANE_FILES.has(base) || isRepairDirRel(relInRun) || isProbeResultRel(relInRun)) {
       return {
         action: 'block',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
@@ -1499,7 +1508,7 @@ function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
   if (sibWriteMatch) {
     const base = path.posix.basename(relTarget);
     const sibRel = relTarget.slice(sibWriteMatch[0].length);
-    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel)) {
+    if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel) || isProbeResultRel(sibRel)) {
       return {
         action: 'block',
         reason: `Autoresearch RSI control-plane guard: '${relTarget}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs and cannot be hand-edited. Set AR_DISABLE_EVAL_GUARD=1 to override.`
@@ -1898,6 +1907,35 @@ const DEVIN_CLI_BOOLEAN_FLAGS = {
 };
 let devinCanonicalCliRegistry = null;
 
+function readDevinLibDirHashes(libDir) {
+  if (!fs.existsSync(libDir)) return null;
+  try {
+    const st = fs.statSync(libDir);
+    if (!st.isDirectory()) return null;
+    const entries = fs.readdirSync(libDir).filter((n) => n.endsWith('.mjs')).sort();
+    const map = {};
+    for (const name of entries) {
+      const fp = path.join(libDir, name);
+      if (!fs.statSync(fp).isFile()) return null;
+      map[name] = crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function devinLibHashesMatch(expectedList, candidateMap) {
+  if (!candidateMap || !Array.isArray(expectedList) || expectedList.length === 0) return false;
+  const candKeys = Object.keys(candidateMap).sort();
+  for (const exp of expectedList) {
+    const expKeys = Object.keys(exp).sort();
+    if (expKeys.length !== candKeys.length) continue;
+    if (expKeys.every((k, i) => k === candKeys[i] && exp[k] === candidateMap[k])) return true;
+  }
+  return false;
+}
+
 function getDevinCanonicalCliRegistry() {
   if (devinCanonicalCliRegistry) return devinCanonicalCliRegistry;
   const byName = {};
@@ -1910,6 +1948,7 @@ function getDevinCanonicalCliRegistry() {
   for (const cliName of DEVIN_CANONICAL_CLI_NAMES) {
     const paths = new Set();
     const hashes = new Set();
+    const libHashSets = [];
     for (const relDir of relDirs) {
       const candidate = path.resolve(__dirname, relDir, cliName);
       if (fs.existsSync(candidate)) {
@@ -1917,9 +1956,13 @@ function getDevinCanonicalCliRegistry() {
         try {
           hashes.add(crypto.createHash('sha256').update(fs.readFileSync(candidate)).digest('hex'));
         } catch { /* ignore */ }
+        if (cliName === 'rsi-gate.mjs') {
+          const lm = readDevinLibDirHashes(path.join(path.dirname(candidate), 'rsi-lib'));
+          if (lm) libHashSets.push(lm);
+        }
       }
     }
-    byName[cliName] = { paths, hashes };
+    byName[cliName] = { paths, hashes, libHashSets };
   }
   devinCanonicalCliRegistry = byName;
   return byName;
@@ -1936,11 +1979,15 @@ function resolveDevinCanonicalCliName(cwd, scriptTok) {
   if (!fs.existsSync(absTarget)) return null;
   try {
     const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
-    if (registry.hashes.has(hash)) return base;
+    if (!registry.hashes.has(hash)) return null;
+    if (base === 'rsi-gate.mjs') {
+      const candLib = readDevinLibDirHashes(path.join(path.dirname(absTarget), 'rsi-lib'));
+      if (!devinLibHashesMatch(registry.libHashSets, candLib)) return null;
+    }
+    return base;
   } catch {
     return null;
   }
-  return null;
 }
 
 function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, aliasDepth) {
@@ -1968,6 +2015,9 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
         } else if (flagName === 'diagnostics' || flagName === 'record-select') {
           const er = checkDevinBashRead(activeDir, cwd, val);
           if (er) return er;
+        } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
+          const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
+          if (subErr) return subErr;
         } else if (flagName === 'holdout-cmd' && val) {
           if (
             subcommand === 'finalize' &&

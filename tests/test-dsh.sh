@@ -748,5 +748,30 @@ node -e 'const r=JSON.parse(process.argv[1]); if(r.diag!=="deny"||r.out!=="deny"
   && pass "SF-12: dsh canonical CLI screens --diagnostics/--out/--events-json/--guided-history and --apply=true/false" \
   || fail "SF-12: dsh canonical CLI check failed (got: $DSH_SF12_OUT)"
 
+# Wave 3: DSH eval-guard-core locks probes/*.result.json & pareto-frontier.json, asks on pareto promote, denies holdout probe cmd
+DSH_W3_OUT=$(node --input-type=module -e '
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { evaluateToolCall } = await import(pathToFileURL(process.argv[1]).href);
+const root = process.argv[2];
+const ws = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-w3-"));
+fs.mkdirSync(path.join(ws, "autoresearch", "rsi-dsh", "probes"), { recursive: true });
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", ".ar-active"), "2026-12-20T00:00:00Z\n");
+fs.writeFileSync(path.join(ws, "autoresearch", "rsi-dsh", "rsi-manifest.json"), JSON.stringify({ repo_root: ws, run_dir: "autoresearch/rsi-dsh", status: "active", scope: ["src/**"], holdout_patterns: ["holdout/**"] }));
+const res = {
+  pr: evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "rsi-dsh", "probes", "p1.result.json") } })?.decision,
+  pf: evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "rsi-dsh", "pareto-frontier.json") } })?.decision,
+  prom: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" pareto promote --manifest autoresearch/rsi-dsh/rsi-manifest.json --sha abcdef123456` } })?.decision,
+  pcmd: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" probe run --manifest autoresearch/rsi-dsh/rsi-manifest.json --name p1 --cmd "cat holdout/sealed.json"` } })?.decision,
+};
+fs.rmSync(ws, { recursive: true, force: true });
+console.log(JSON.stringify(res));
+' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT" 2>&1 || true)
+node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r.prom!=="ask"||r.pcmd!=="deny") process.exit(1);' "$DSH_W3_OUT" \
+  && pass "Wave 3: dsh denies probe result & pareto-frontier writes, asks on pareto promote, denies holdout probe cmd" \
+  || fail "Wave 3: dsh check failed (got: $DSH_W3_OUT)"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

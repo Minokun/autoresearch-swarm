@@ -1722,7 +1722,9 @@ for cmd_case in \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" stepping-stone add --manifest autoresearch/rsi-bash/rsi-manifest.json --diagnostics holdout/sealed.json --sha abc --metric 1 --orthogonal-metric r=1:higher_is_better --axis a --summary s --guard-passed true|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" fork-prep --manifest autoresearch/rsi-bash/rsi-manifest.json --record-select holdout/sealed.json|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-bash/rsi-manifest.json --ack-degraded-holdout --skip-holdout|allow" \
-  "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/sealed.json|deny"; do
+  "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/sealed.json|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" probe run --manifest autoresearch/rsi-bash/rsi-manifest.json --name p1 --cmd \"cat holdout/sealed.json\"|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto promote --manifest autoresearch/rsi-bash/rsi-manifest.json --sha abcdef123456|ask"; do
   IFS='|' read -r cmdstr cexpect <<< "$cmd_case"
   TOTAL=$((TOTAL + 1))
   C_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$BASH_WS" "$cmdstr" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
@@ -1761,6 +1763,47 @@ else
 fi
 (cd "$SF5_ORIG" && git worktree remove -f "$SF5_ORIG/.wt-sf5" >/dev/null 2>&1 || true)
 rm -rf "$SF5_ORIG"
+
+# Wave 3: Phase A sibling rsi-lib tamper check, Phase B probe result write-deny/read-allow, Phase C pareto-frontier write-deny/read-allow
+mkdir -p "$BASH_WS/src/rsi-lib"
+cp "$REPO_ROOT/scripts/rsi-gate.mjs" "$BASH_WS/src/rsi-gate.mjs"
+cp -R "$REPO_ROOT/scripts/rsi-lib/"* "$BASH_WS/src/rsi-lib/"
+printf '\n// tampered\n' >> "$BASH_WS/src/rsi-lib/locks.mjs"
+TOTAL=$((TOTAL + 1))
+W3_LIB_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:"node src/rsi-gate.mjs evaluate --manifest autoresearch/rsi-bash/rsi-manifest.json --description holdout/sealed.json"}}))' "$BASH_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+if [[ "$W3_LIB_OUT" == *'"deny"'* ]]; then
+  printf '  PASS: %s\n' "Wave 3A: tampered sibling rsi-lib/ denies canonical rsi-gate exemption"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s (%s)\n' "Wave 3A: tampered sibling rsi-lib/ denies canonical rsi-gate exemption" "$W3_LIB_OUT"
+  FAIL=$((FAIL + 1))
+fi
+
+for w3_case in \
+  "Write|autoresearch/rsi-bash/probes/p1.result.json|deny" \
+  "Write|autoresearch/rsi-bash/probes/index.json|deny" \
+  "Read|autoresearch/rsi-bash/probes/p1.result.json|allow" \
+  "Write|autoresearch/rsi-bash/pareto-frontier.json|deny" \
+  "Read|autoresearch/rsi-bash/pareto-frontier.json|allow"; do
+  IFS='|' read -r tname tpath texpect <<< "$w3_case"
+  TOTAL=$((TOTAL + 1))
+  W3_OUT=$(echo "{\"tool_name\":\"$tname\",\"cwd\":\"$BASH_WS\",\"tool_input\":{\"file_path\":\"$BASH_WS/$tpath\",\"content\":\"{}\"}}" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+  if [[ "$texpect" == "allow" ]]; then
+    if ! printf '%s' "$W3_OUT" | grep -q '"deny"\|"ask"'; then
+      printf '  PASS: %s\n' "Wave 3: eval-guard allows $tname on $tpath"
+      PASS=$((PASS + 1))
+    else
+      printf '  FAIL: %s\n' "Wave 3: eval-guard unexpectedly blocked $tname on $tpath ($W3_OUT)"
+      FAIL=$((FAIL + 1))
+    fi
+  elif printf '%s' "$W3_OUT" | grep -q "\"$texpect\""; then
+    printf '  PASS: %s\n' "Wave 3: eval-guard returns $texpect for $tname on $tpath"
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL: %s\n' "Wave 3: eval-guard expected $texpect for $tname on $tpath ($W3_OUT)"
+    FAIL=$((FAIL + 1))
+  fi
+done
 
 rm -rf "$BASH_WS"
 

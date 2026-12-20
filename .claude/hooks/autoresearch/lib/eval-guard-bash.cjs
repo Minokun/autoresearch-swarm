@@ -1048,8 +1048,11 @@ function worstDecision(results) {
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
   if (pos.includes('sync-incumbent')) return true;
-  const idx = pos.indexOf('amend');
-  return idx !== -1 && pos.indexOf('apply', idx + 1) !== -1;
+  const amendIdx = pos.indexOf('amend');
+  if (amendIdx !== -1 && pos.indexOf('apply', amendIdx + 1) !== -1) return true;
+  const paretoIdx = pos.indexOf('pareto');
+  if (paretoIdx !== -1 && pos[paretoIdx + 1] === 'promote') return true;
+  return false;
 }
 
 function hasExplicitOptionBeforeEnd(args, shortChars, longNames) {
@@ -1093,6 +1096,35 @@ function createBashEvaluator(deps) {
 
   let canonicalCliRegistry = null;
 
+  function readLibDirHashes(libDir) {
+    if (!fs.existsSync(libDir)) return null;
+    try {
+      const st = fs.statSync(libDir);
+      if (!st.isDirectory()) return null;
+      const entries = fs.readdirSync(libDir).filter((n) => n.endsWith('.mjs')).sort();
+      const map = {};
+      for (const name of entries) {
+        const fp = path.join(libDir, name);
+        if (!fs.statSync(fp).isFile()) return null;
+        map[name] = crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
+  function libHashesMatch(expectedList, candidateMap) {
+    if (!candidateMap || !Array.isArray(expectedList) || expectedList.length === 0) return false;
+    const candKeys = Object.keys(candidateMap).sort();
+    for (const exp of expectedList) {
+      const expKeys = Object.keys(exp).sort();
+      if (expKeys.length !== candKeys.length) continue;
+      if (expKeys.every((k, i) => k === candKeys[i] && exp[k] === candidateMap[k])) return true;
+    }
+    return false;
+  }
+
   function getCanonicalCliRegistry() {
     if (canonicalCliRegistry) return canonicalCliRegistry;
     const byName = {};
@@ -1105,6 +1137,7 @@ function createBashEvaluator(deps) {
     for (const cliName of CANONICAL_CLI_NAMES) {
       const paths = new Set();
       const hashes = new Set();
+      const libHashSets = [];
       for (const relDir of relDirs) {
         const candidate = path.resolve(hookDir, relDir, cliName);
         if (fs.existsSync(candidate)) {
@@ -1115,9 +1148,13 @@ function createBashEvaluator(deps) {
           } catch {
             // ignore unreadable
           }
+          if (cliName === 'rsi-gate.mjs') {
+            const lm = readLibDirHashes(path.join(path.dirname(candidate), 'rsi-lib'));
+            if (lm) libHashSets.push(lm);
+          }
         }
       }
-      byName[cliName] = { paths, hashes };
+      byName[cliName] = { paths, hashes, libHashSets };
     }
     canonicalCliRegistry = byName;
     return byName;
@@ -1138,11 +1175,15 @@ function createBashEvaluator(deps) {
     if (!fs.existsSync(absTarget)) return null;
     try {
       const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
-      if (registry.hashes.has(hash)) return base;
+      if (!registry.hashes.has(hash)) return null;
+      if (base === 'rsi-gate.mjs') {
+        const candLib = readLibDirHashes(path.join(path.dirname(absTarget), 'rsi-lib'));
+        if (!libHashesMatch(registry.libHashSets, candLib)) return null;
+      }
+      return base;
     } catch {
       return null;
     }
-    return null;
   }
 
   function isPathLike(cand, cwd, manifest) {
@@ -1410,6 +1451,8 @@ function createBashEvaluator(deps) {
             results.push(checkBashWrite(activeDir, cwd, val));
           } else if (flagName === 'diagnostics' || flagName === 'record-select') {
             results.push(checkBashRead(activeDir, cwd, val));
+          } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
+            results.push(evaluateBashCommand(activeDir, cwd, val));
           } else if (flagName === 'holdout-cmd' && val) {
             if (
               subcommand === 'finalize' &&

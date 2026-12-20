@@ -346,6 +346,75 @@ else:
         else ""
     )
     # End Same-Axis Self-Contrast helper
+    # Isolated Probes helper (<= 150 tok)
+    probes_excerpt = None
+    if run_dir_rel:
+        probes_idx_abs = os.path.join(repo_root, str(run_dir_rel).rstrip("/"), "probes", "index.json")
+        if os.path.isfile(probes_idx_abs):
+            try:
+                with open(probes_idx_abs, "r", encoding="utf-8") as pfh:
+                    pdoc = json.load(pfh)
+                valid_probes = [
+                    p for p in (pdoc.get("probes") if isinstance(pdoc, dict) and isinstance(pdoc.get("probes"), list) else [])
+                    if isinstance(p, dict) and p.get("ok") is True and p.get("status") == "ok"
+                ]
+                compact_probes = [
+                    {
+                        "n": str(p.get("name") or "")[:32],
+                        "st": p.get("status"),
+                        "ms": int(p.get("elapsed_ms") or 0),
+                        **({"ax": str(p.get("axis"))[:20]} if p.get("axis") else {}),
+                        **({"s": str(p.get("summary"))[:80]} if p.get("summary") else {}),
+                    }
+                    for p in reversed(valid_probes[-4:])
+                ]
+                if compact_probes:
+                    ptxt = json.dumps(compact_probes, separators=(",", ":"), ensure_ascii=False)
+                    while len(ptxt) > 600 and compact_probes:
+                        compact_probes.pop()
+                        ptxt = json.dumps(compact_probes, separators=(",", ":"), ensure_ascii=False)
+                    if compact_probes:
+                        probes_excerpt = ptxt if len(ptxt) <= 600 else ptxt[:597] + "..."
+            except (OSError, ValueError, TypeError):
+                probes_excerpt = None
+    probes_section = (
+        f"\n## Isolated Probe Evidence (<= 150 tok)\n"
+        f"Audit against Check 7/8 (`causal_and_sim_consistency` / `attribution_evidence_verified`).\n"
+        f"```json\n{probes_excerpt}\n```\n"
+        if probes_excerpt
+        else ""
+    )
+    # End Isolated Probes helper
+    # Pareto Frontier helper (<= 150 tok)
+    pareto_excerpt = None
+    if run_dir_rel and manifest.get("objective_mode") == "pareto":
+        pareto_abs = os.path.join(repo_root, str(run_dir_rel).rstrip("/"), manifest.get("pareto_file") or "pareto-frontier.json")
+        if os.path.isfile(pareto_abs):
+            try:
+                with open(pareto_abs, "r", encoding="utf-8") as pffh:
+                    pfdoc = json.load(pffh)
+                pts = pfdoc.get("points") if isinstance(pfdoc, dict) and isinstance(pfdoc.get("points"), list) else []
+                compact_pts = [
+                    {"s": str(pt.get("sha") or "")[:8], "o": pt.get("objectives")}
+                    for pt in pts[:6]
+                    if isinstance(pt, dict)
+                ]
+                if compact_pts:
+                    pftxt = json.dumps({"n": len(pts), "p": compact_pts}, separators=(",", ":"), ensure_ascii=False)
+                    while len(pftxt) > 600 and len(compact_pts) > 1:
+                        compact_pts.pop()
+                        pftxt = json.dumps({"n": len(pts), "p": compact_pts}, separators=(",", ":"), ensure_ascii=False)
+                    pareto_excerpt = pftxt if len(pftxt) <= 600 else pftxt[:597] + "..."
+            except (OSError, ValueError, TypeError):
+                pareto_excerpt = None
+    pareto_section = (
+        f"\n## Pareto Frontier Summary (<= 150 tok)\n"
+        f"Audit multi-objective trade-offs without relaxing guard bounds.\n"
+        f"```json\n{pareto_excerpt}\n```\n"
+        if pareto_excerpt
+        else ""
+    )
+    # End Pareto Frontier helper
     zero_hit_kept = []
     claim_mismatch_kept = []
     sim_carried_from = None
@@ -516,7 +585,7 @@ Keys: `ep`=epoch, `n`=kept_pts, `inc`=incumbent12, `bm`=base_margin, `im`=inc_ma
 ```json
 {guard_drift_excerpt}
 ```
-{contrast_section}
+{contrast_section}{probes_section}{pareto_section}
 
 ## Experiment Ledger (rsi-results.tsv tail)
 ```tsv

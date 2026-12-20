@@ -1021,6 +1021,47 @@ with tempfile.TemporaryDirectory() as td:
 assert 'norm_att_rd != norm_cur_rd' in src
 PY
 
+# Wave 3: rsi-critic.py loads probes/index.json & pareto-frontier.json excerpts + eval-guard locks
+"$PYTHON_BIN" - "$SKILL_DIR/workflows/rsi-critic.py" <<'PY' \
+  && pass "Wave 3: antigravity rsi-critic.py parses isolated probes and pareto frontier excerpts (<=600 chars)" \
+  || fail "Wave 3: antigravity rsi-critic.py probes/pareto excerpt check failed"
+import json, os, sys, tempfile, textwrap
+wf = sys.argv[1]
+src = open(wf, "r", encoding="utf-8").read()
+ps = src.index("    # Isolated Probes helper")
+pe = src.index("    # End Isolated Probes helper")
+pblock = textwrap.dedent(src[ps:pe])
+fs_ = src.index("    # Pareto Frontier helper")
+fe_ = src.index("    # End Pareto Frontier helper")
+fblock = textwrap.dedent(src[fs_:fe_])
+with tempfile.TemporaryDirectory() as td:
+    rd = os.path.join(td, "autoresearch", "rsi-w3a")
+    os.makedirs(os.path.join(rd, "probes"), exist_ok=True)
+    json.dump({"probes": [{"name": "p1", "ok": True, "status": "ok", "elapsed_ms": 12, "summary": "ok"}]}, open(os.path.join(rd, "probes", "index.json"), "w"))
+    json.dump({"points": [{"sha": "abcdef123456", "objectives": {"score": 0.7, "lat": 50}}]}, open(os.path.join(rd, "pareto-frontier.json"), "w"))
+    manifest = {"objective_mode": "pareto", "pareto_file": "pareto-frontier.json"}
+    ns1 = {"os": os, "json": json, "repo_root": td, "run_dir_rel": "autoresearch/rsi-w3a"}
+    exec("def _p():\n" + "\n".join("    " + ln for ln in pblock.splitlines()) + "\n    return probes_excerpt\n", ns1)
+    pout = ns1["_p"]()
+    assert pout and len(pout) <= 600 and "p1" in pout
+    ns2 = {"os": os, "json": json, "manifest": manifest, "repo_root": td, "run_dir_rel": "autoresearch/rsi-w3a"}
+    exec("def _f():\n" + "\n".join("    " + ln for ln in fblock.splitlines()) + "\n    return pareto_excerpt\n", ns2)
+    fout = ns2["_f"]()
+    assert fout and len(fout) <= 600 and "abcdef12" in fout
+PY
+
+AGY_W3=$(mktemp -d)
+mkdir -p "$AGY_W3/autoresearch/rsi-aw3/probes"
+printf '2026-12-20T00:00:00Z\n' > "$AGY_W3/autoresearch/rsi-aw3/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-aw3","status":"active","scope":["src/**"]}\n' "$AGY_W3" > "$AGY_W3/autoresearch/rsi-aw3/rsi-manifest.json"
+AGY_W3_P=$(printf '{"cwd":"%s","toolCall":{"name":"write_file","args":{"Path":"%s/autoresearch/rsi-aw3/probes/p1.result.json","Content":"{}"}}}' "$AGY_W3" "$AGY_W3" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+AGY_W3_PF=$(printf '{"cwd":"%s","toolCall":{"name":"write_file","args":{"Path":"%s/autoresearch/rsi-aw3/pareto-frontier.json","Content":"{}"}}}' "$AGY_W3" "$AGY_W3" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+AGY_W3_PR=$(printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"node \\"%s/scripts/rsi-gate.mjs\\" pareto promote --manifest autoresearch/rsi-aw3/rsi-manifest.json --sha abcdef123456"}}}' "$AGY_W3" "$REPO_ROOT" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+rm -rf "$AGY_W3"
+assert_contains '"deny"' "$AGY_W3_P" "Wave 3: antigravity denies write to probes/p1.result.json"
+assert_contains '"deny"' "$AGY_W3_PF" "Wave 3: antigravity denies write to pareto-frontier.json"
+assert_contains '"ask"' "$AGY_W3_PR" "Wave 3: antigravity asks on pareto promote"
+
 grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && grep -q 'holdout record' "$SKILL_DIR/discover.md" \
   && grep -q 'closeout-check' "$SKILL_DIR/discover.md" \

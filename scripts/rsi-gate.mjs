@@ -13,6 +13,8 @@
 //   rsi-gate.mjs amend <propose|apply|list> --manifest <path> [options]
 //   rsi-gate.mjs regret --manifest <path> [options]
 //   rsi-gate.mjs stepping-stone <add|list|prune|digest> --manifest <path> [options]
+//   rsi-gate.mjs probe <run|list|digest> --manifest <path> [options]
+//   rsi-gate.mjs pareto <list|digest|promote> --manifest <path> [options]
 //   rsi-gate.mjs repair-checkout --manifest <path> [options]
 //   rsi-gate.mjs repair-abandon --manifest <path> [options]
 //   rsi-gate.mjs stage <record|list> --manifest <path> [options]
@@ -32,30 +34,102 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import {
+  DEFAULT_MANIFEST_LOCK_LEASE_SEC,
+  DEFAULT_REPAIR_LOCK_LEASE_SEC,
+  MIN_CROSS_HOST_STALE_LOCK_SEC,
+  realpathSafe,
+  toPosix,
+  sha256File,
+  sha256NullableFile,
+  sha256Buffer,
+  manifestLockPathForRun,
+  repairLockPathForRun,
+  isPidAliveSameHost,
+  sleepSyncMs,
+  writeFileAtomic,
+  writeJsonAtomic,
+  readJsonFileOrNull,
+  acquireNamedLock as acquireNamedLockLib,
+  withFileLock as withFileLockLib,
+  withManifestLock as withManifestLockLib,
+} from './rsi-lib/locks.mjs';
+import {
+  GUARD_MARGINS_LOG_FILE,
+  GUARD_MARGIN_DRIFT_FILE,
+  GUARD_MARGINS_TAIL_MAX_BYTES,
+  GUARD_MARGINS_MAX_KEEP_ROWS,
+  GUARD_MARGIN_DRIFT_MAX_CHARS,
+  guardMarginsPathForRun,
+  guardMarginDriftPathForRun,
+  roundSig4,
+  parseNumericMetric,
+  computeGuardMargins,
+  appendGuardMarginRow,
+  readGuardMarginsTail,
+  ruleMarginFromRow,
+  buildGuardMarginDrift,
+  writeGuardMarginDrift,
+} from './rsi-lib/drift.mjs';
+import {
+  DEFAULT_PROTECTED_EVAL_RE,
+  REPAIR_PATCH_REL_RE,
+  BEHAVIOR_SIG_MAX_BYTES,
+  BEHAVIOR_SIG_MAX_FAILED_HASHES,
+  BEHAVIOR_SIG_MAX_BUCKETS,
+  STEPPING_STONE_DIGEST_MAX_CHARS,
+  inferOrthogonalDirection,
+  parseOrthogonalMetricSpec as parseOrthogonalMetricSpecLib,
+  isStrictlyBetterOrthogonal,
+  loadSteppingStones,
+  saveSteppingStones,
+  isProtectedEvalPath as isProtectedEvalPathLib,
+  shortSha12,
+  round4Plain,
+  buildBehaviorSig as buildBehaviorSigLib,
+  stoneComplementarity,
+  stoneBucketOverlap,
+  normPrimaryForDirection,
+  normOrthForDirection,
+  paretoDominates,
+  computeDisjointStonePairs,
+  estimateCjkTokens,
+  buildSteppingStoneDigest,
+} from './rsi-lib/stones.mjs';
+import {
+  runIsolatedProbe,
+  loadProbesIndex,
+  buildProbesDigest,
+} from './rsi-lib/probes.mjs';
+import {
+  PARETO_FRONTIER_FILE,
+  PARETO_MAX_FRONTIER,
+  PARETO_EPS,
+  normalizeObjectiveSpecs,
+  extractObjectivesFromEval,
+  evaluateCandidateAgainstFrontier,
+  loadParetoFrontier,
+  saveParetoFrontier,
+  pruneAndInsertFrontier,
+  computeParetoKnee,
+  buildParetoDigest,
+} from './rsi-lib/pareto.mjs';
 
 function die(msg, code = 2) {
   console.error(`rsi-gate error: ${msg}`);
   process.exit(code);
 }
 
-function realpathSafe(p) {
-  const abs = path.resolve(p);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    const parent = path.dirname(abs);
-    if (parent && parent !== abs) {
-      return path.join(realpathSafe(parent), path.basename(abs));
-    }
-    return abs;
-  }
+function acquireNamedLock(lockPath, leaseSec = DEFAULT_REPAIR_LOCK_LEASE_SEC, waitTimeoutMs = 15000) {
+  return acquireNamedLockLib(lockPath, leaseSec, waitTimeoutMs, { onTimeout: (msg) => die(msg) });
 }
 
-function toPosix(p) {
-  return String(p || '')
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '')
-    .replace(/\/+$/, '');
+function withFileLock(lockPath, fn, opts = {}) {
+  return withFileLockLib(lockPath, fn, { ...opts, onTimeout: (msg) => die(msg) });
+}
+
+function withManifestLock(runDirAbs, fn, opts = {}) {
+  return withManifestLockLib(runDirAbs, fn, { ...opts, onTimeout: (msg) => die(msg) });
 }
 
 function isTransientCachePath(relPath) {
@@ -209,18 +283,6 @@ function matchesHoldout(relPath, patterns) {
     }
   }
   return false;
-}
-
-function sha256File(absPath) {
-  try {
-    if (!fs.existsSync(absPath)) return null;
-    const st = fs.statSync(absPath);
-    if (!st.isFile()) return null;
-    const data = fs.readFileSync(absPath);
-    return crypto.createHash('sha256').update(data).digest('hex');
-  } catch {
-    return null;
-  }
 }
 
 function runGit(args, cwd) {
@@ -414,6 +476,9 @@ function normalizeJsonEval(obj, metricVal) {
     diagnostics: obj.diagnostics && typeof obj.diagnostics === 'object' && !Array.isArray(obj.diagnostics)
       ? obj.diagnostics
       : null,
+    objectives: obj.objectives && typeof obj.objectives === 'object' && !Array.isArray(obj.objectives)
+      ? obj.objectives
+      : null,
     verdict: typeof obj.verdict === 'string' ? obj.verdict : null,
     passed: typeof obj.passed === 'boolean' ? obj.passed : null,
     raw_json: obj,
@@ -495,11 +560,8 @@ const SOFT_HURT_ZERO_METRICS = Object.freeze({
 const REGRET_DIGEST_MAX_CHARS = 1280; // <= 320 tok at Math.ceil(chars / 4)
 const REGRET_CRITIC_MAX_CHARS = 800;  // <= 200 tok at Math.ceil(chars / 4)
 const REGRET_ID_MAX_CHARS = 40;
-const DEFAULT_MANIFEST_LOCK_LEASE_SEC = 60;
-const DEFAULT_REPAIR_LOCK_LEASE_SEC = 60;
 const DEFAULT_REPAIR_TTL_SEC = 1800;
 const MAX_REPAIR_PATCH_BYTES = 2 * 1024 * 1024;
-const MIN_CROSS_HOST_STALE_LOCK_SEC = 300;
 const TERMINAL_REPAIR_STATUSES = new Set([
   'promoted',
   'exhausted',
@@ -537,16 +599,8 @@ function regretDigestPathForRun(runDirAbs) {
   return path.join(runDirAbs, 'regret-digest.json');
 }
 
-function manifestLockPathForRun(runDirAbs) {
-  return path.join(runDirAbs, '.manifest.lock');
-}
-
 function repairsDirForRun(runDirAbs) {
   return path.join(runDirAbs, 'repairs');
-}
-
-function repairLockPathForRun(runDirAbs) {
-  return path.join(runDirAbs, '.repair.lock');
 }
 
 function repairTokenPaths(runDirAbs, token) {
@@ -572,82 +626,6 @@ function computeEvalLeaseSec(manifest) {
   const confirmTotal = manifest?.confirm_cmd ? confirmTimeout * Math.max(1, seedCount) : 0;
   const guardTotal = manifest?.guard_cmd ? baseTimeout : 0;
   return Math.max(baseTimeout + confirmTotal + guardTotal + 120, 300);
-}
-
-function acquireNamedLock(lockPath, leaseSec = DEFAULT_REPAIR_LOCK_LEASE_SEC, waitTimeoutMs = 15000) {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const token = crypto.randomUUID();
-  const hostname = os.hostname();
-  const deadline = Date.now() + Math.max(1000, waitTimeoutMs);
-  let acquired = false;
-
-  while (!acquired) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        const payload = JSON.stringify({
-          pid: process.pid,
-          host: hostname,
-          token,
-          acquired_at: new Date().toISOString(),
-          lease_sec: Math.max(5, leaseSec),
-        }) + '\n';
-        fs.writeFileSync(fd, payload, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      let canReclaim = false;
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8');
-        const holder = JSON.parse(raw);
-        const holderHost = String(holder?.host || '');
-        const holderPid = Number(holder?.pid);
-        const holderLease = Math.max(1, Number(holder?.lease_sec ?? leaseSec));
-        const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
-        const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
-        if (holderHost === hostname) {
-          if (!isPidAliveSameHost(holderPid)) canReclaim = true;
-        } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
-          canReclaim = true;
-        }
-      } catch {
-        try {
-          const st = fs.statSync(lockPath);
-          if ((Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC) {
-            canReclaim = true;
-          }
-        } catch {
-          continue;
-        }
-      }
-      if (canReclaim) {
-        try { fs.rmSync(lockPath, { force: true }); } catch { /* retry */ }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        die(`Timed out waiting for lock: ${lockPath}`);
-      }
-      sleepSyncMs(25);
-    }
-  }
-
-  let released = false;
-  return function release() {
-    if (released) return;
-    released = true;
-    try {
-      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (current?.token === token) {
-        fs.rmSync(lockPath, { force: true });
-      }
-    } catch {
-      // already removed
-    }
-  };
 }
 
 function withRepairLock(runDirAbs, fn, opts = {}) {
@@ -849,211 +827,6 @@ function validatePatchPathsForManifest(manifest, patchBuf) {
   return { ok: true, paths };
 }
 
-function writeFileAtomic(fp, data) {
-  const dir = path.dirname(fp);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${fp}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
-  let fd = null;
-  try {
-    fd = fs.openSync(tmpPath, 'w');
-    let written = 0;
-    while (written < buf.length) {
-      written += fs.writeSync(fd, buf, written, buf.length - written);
-    }
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = null;
-    fs.renameSync(tmpPath, fp);
-    try {
-      const dfd = fs.openSync(dir, 'r');
-      try {
-        fs.fsyncSync(dfd);
-      } finally {
-        fs.closeSync(dfd);
-      }
-    } catch {
-      // best-effort directory fsync
-    }
-  } catch (err) {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
-}
-
-function sha256NullableFile(absPath) {
-  if (!absPath || !fs.existsSync(absPath)) return null;
-  return sha256File(absPath);
-}
-
-function sha256Buffer(data) {
-  const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function isPidAliveSameHost(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    if (err && err.code === 'ESRCH') return false;
-    // EPERM (or other non-ESRCH) means process exists
-    return true;
-  }
-}
-
-function sleepSyncMs(ms) {
-  const waitMs = Math.max(1, Number(ms) || 1);
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
-  } catch {
-    const until = Date.now() + waitMs;
-    while (Date.now() < until) { /* fallback busy wait */ }
-  }
-}
-
-function writeJsonAtomic(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  const fd = fs.openSync(tmpPath, 'w');
-  try {
-    fs.writeFileSync(fd, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.fsyncSync(fd);
-  } catch (err) {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
-  fs.closeSync(fd);
-  fs.renameSync(tmpPath, filePath);
-}
-
-function readLockSnapshotForReclaim(lockPath, hostname) {
-  let st;
-  try {
-    st = fs.statSync(lockPath);
-  } catch {
-    return null;
-  }
-  try {
-    const raw = fs.readFileSync(lockPath, 'utf8');
-    const holder = JSON.parse(raw);
-    const holderHost = String(holder?.host || '');
-    const holderPid = Number(holder?.pid);
-    const holderLease = Math.max(1, Number(holder?.lease_sec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
-    const acquiredMs = Date.parse(String(holder?.acquired_at || ''));
-    const ageSec = Number.isFinite(acquiredMs) ? (Date.now() - acquiredMs) / 1000 : Infinity;
-    let canReclaim = false;
-    if (holderHost === hostname) {
-      if (!isPidAliveSameHost(holderPid)) canReclaim = true;
-    } else if (ageSec >= Math.max(MIN_CROSS_HOST_STALE_LOCK_SEC, holderLease)) {
-      canReclaim = true;
-    }
-    return { canReclaim, token: holder?.token ? String(holder.token) : null, ino: st.ino, mtimeMs: st.mtimeMs };
-  } catch {
-    const canReclaim = (Date.now() - st.mtimeMs) / 1000 >= MIN_CROSS_HOST_STALE_LOCK_SEC;
-    return { canReclaim, token: null, ino: st.ino, mtimeMs: st.mtimeMs };
-  }
-}
-
-function reclaimStaleFileLockAtomic(lockPath, snapshot, hostname) {
-  const reclaimPath = `${lockPath}.reclaim.lock`;
-  let acquired = false;
-  try {
-    const fd = fs.openSync(reclaimPath, 'wx');
-    fs.closeSync(fd);
-    acquired = true;
-  } catch (err) {
-    if (err && err.code === 'EEXIST') {
-      try {
-        const rst = fs.statSync(reclaimPath);
-        if (Date.now() - rst.mtimeMs > 5000) {
-          fs.rmSync(reclaimPath, { force: true });
-        }
-      } catch { /* ignore */ }
-    }
-    return false;
-  }
-  try {
-    const current = readLockSnapshotForReclaim(lockPath, hostname);
-    if (!current || !current.canReclaim) return false;
-    const sameHolder = snapshot.token && current.token
-      ? snapshot.token === current.token
-      : (snapshot.ino === current.ino && snapshot.mtimeMs === current.mtimeMs);
-    if (!sameHolder) return false;
-    fs.rmSync(lockPath, { force: true });
-    return true;
-  } finally {
-    if (acquired) {
-      try { fs.rmSync(reclaimPath, { force: true }); } catch { /* ignore */ }
-    }
-  }
-}
-
-function withFileLock(lockPath, fn, opts = {}) {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const leaseSec = Math.max(5, Number(opts.leaseSec ?? DEFAULT_MANIFEST_LOCK_LEASE_SEC));
-  const waitTimeoutMs = Math.max(1000, Number(opts.waitTimeoutMs ?? 15000));
-  const label = opts.label || 'file';
-  const token = crypto.randomUUID();
-  const hostname = os.hostname();
-  const deadline = Date.now() + waitTimeoutMs;
-  let acquired = false;
-
-  while (!acquired) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        const payload = JSON.stringify({
-          pid: process.pid,
-          host: hostname,
-          token,
-          acquired_at: new Date().toISOString(),
-          lease_sec: leaseSec,
-        }) + '\n';
-        fs.writeFileSync(fd, payload, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      const snap = readLockSnapshotForReclaim(lockPath, hostname);
-      if (!snap) continue;
-      if (snap.canReclaim) {
-        reclaimStaleFileLockAtomic(lockPath, snap, hostname);
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        die(`Timed out waiting for ${label} lock: ${lockPath}`);
-      }
-      sleepSyncMs(25);
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    try {
-      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (current?.token === token) {
-        fs.rmSync(lockPath, { force: true });
-      }
-    } catch {
-      // lock already removed or unreadable
-    }
-  }
-}
-
-function withManifestLock(runDirAbs, fn, opts = {}) {
-  return withFileLock(manifestLockPathForRun(runDirAbs), fn, { ...opts, label: 'manifest' });
-}
-
 function updateManifestAtomic(manifestPath, mutator) {
   const abs = path.resolve(manifestPath);
   const runDirAbs = path.dirname(abs);
@@ -1063,15 +836,6 @@ function updateManifestAtomic(manifestPath, mutator) {
     writeFileAtomic(abs, JSON.stringify(fresh, null, 2) + '\n');
     return fresh;
   });
-}
-
-function readJsonFileOrNull(fp) {
-  if (!fp || !fs.existsSync(fp)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(fp, 'utf8'));
-  } catch {
-    return null;
-  }
 }
 
 function recoverPendingItemsTx(manifestPath) {
@@ -1875,318 +1639,6 @@ function buildRegretDigest({
 
 function writeRegretDigest(runDirAbs, digest) {
   writeFileAtomic(regretDigestPathForRun(runDirAbs), JSON.stringify(digest) + '\n');
-}
-
-const GUARD_MARGINS_LOG_FILE = 'guard-margins.jsonl';
-const GUARD_MARGIN_DRIFT_FILE = 'guard-margin-drift.json';
-const GUARD_MARGINS_TAIL_MAX_BYTES = 262144;
-const GUARD_MARGINS_MAX_KEEP_ROWS = 60;
-const GUARD_MARGIN_DRIFT_MAX_CHARS = 600;
-const GUARD_RULE_RE = /^([A-Za-z0-9_.:-]+)\s*(<=|>=|==|!=|<|>)\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/;
-
-function guardMarginsPathForRun(runDirAbs) {
-  return path.join(runDirAbs, GUARD_MARGINS_LOG_FILE);
-}
-
-function guardMarginDriftPathForRun(runDirAbs) {
-  return path.join(runDirAbs, GUARD_MARGIN_DRIFT_FILE);
-}
-
-function roundSig4(v) {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-  if (Object.is(v, -0) || v === 0) return 0;
-  return Number(v.toPrecision(4));
-}
-
-function parseNumericMetric(raw) {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) {
-    return Number(raw);
-  }
-  return null;
-}
-
-function computeGuardMargins(rules, metricsMap) {
-  const out = [];
-  for (const rawRule of rules || []) {
-    const rule = String(rawRule || '').trim();
-    if (!rule) continue;
-    const m = rule.match(GUARD_RULE_RE);
-    if (!m) continue;
-    const [, key, op, numStr] = m;
-    const bound = Number(numStr);
-    const actual = parseNumericMetric(metricsMap ? metricsMap[key] : undefined);
-    if ((op === '==' || op === '!=') || actual === null || !Number.isFinite(bound)) {
-      out.push({
-        k: key,
-        op,
-        b: bound,
-        actual,
-        margin: null,
-        rel: null,
-        strict_boundary: false,
-        w: null,
-      });
-      continue;
-    }
-    const margin = (op === '<=' || op === '<') ? (bound - actual) : (actual - bound);
-    const strictBoundary = (op === '<' || op === '>') && Math.abs(margin) <= 1e-12;
-    const rel = bound !== 0 ? roundSig4(margin / Math.abs(bound)) : null;
-    out.push({
-      k: key,
-      op,
-      b: bound,
-      actual,
-      margin,
-      rel,
-      strict_boundary: strictBoundary,
-      w: null,
-    });
-  }
-  return out;
-}
-
-function appendGuardMarginRow(runDirAbs, manifest, { source, iteration, sha, metricsMap }) {
-  try {
-    if (!Array.isArray(manifest?.guard_metric_rules) || manifest.guard_metric_rules.length === 0) return;
-    const margins = computeGuardMargins(manifest.guard_metric_rules, metricsMap);
-    const entry = {
-      rubric_epoch: Number(manifest.rubric_epoch ?? 1),
-      source: String(source || 'keep'),
-      iteration: Number.isFinite(Number(iteration)) ? Number(iteration) : 0,
-      sha: String(sha || '').slice(0, 12),
-      at: new Date().toISOString(),
-      margins: margins.map((m) => ({
-        k: m.k,
-        op: m.op,
-        b: m.b,
-        margin: m.margin === null ? null : roundSig4(m.margin),
-        rel: m.rel,
-        ...(m.strict_boundary ? { strict_boundary: true } : {}),
-      })),
-    };
-    fs.mkdirSync(runDirAbs, { recursive: true });
-    fs.appendFileSync(guardMarginsPathForRun(runDirAbs), JSON.stringify(entry) + '\n', 'utf8');
-  } catch {
-    // non-fatal telemetry append
-  }
-}
-
-function readGuardMarginsTail(runDirAbs, targetEpoch) {
-  const logPath = guardMarginsPathForRun(runDirAbs);
-  if (!fs.existsSync(logPath)) {
-    return { exists: false, logTruncated: false, anchorRow: null, amendResetRow: null, keepRows: [] };
-  }
-  let buf;
-  let logTruncated = false;
-  let fd = null;
-  try {
-    const stat = fs.statSync(logPath);
-    const size = stat.size;
-    const offset = Math.max(0, size - GUARD_MARGINS_TAIL_MAX_BYTES);
-    const len = size - offset;
-    buf = Buffer.alloc(len);
-    fd = fs.openSync(logPath, 'r');
-    fs.readSync(fd, buf, 0, len, offset);
-    logTruncated = offset > 0;
-  } catch {
-    return { exists: false, logTruncated: false, anchorRow: null, amendResetRow: null, keepRows: [] };
-  } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
-  let text = buf.toString('utf8');
-  if (logTruncated) {
-    const firstNl = text.indexOf('\n');
-    text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
-  }
-  const lines = text.split('\n');
-  let anchorRow = null;
-  let amendResetRow = null;
-  const keepRows = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let row;
-    try {
-      row = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    if (!row || typeof row !== 'object') continue;
-    if (Number(row.rubric_epoch ?? 1) !== targetEpoch) continue;
-    if (row.source === 'baseline' || row.source === 'amend_base') {
-      if (!logTruncated) anchorRow = row;
-    } else if (row.source === 'amend_reset') {
-      amendResetRow = row;
-    } else if (row.source === 'keep') {
-      keepRows.push(row);
-    }
-  }
-  return {
-    exists: true,
-    logTruncated,
-    anchorRow,
-    amendResetRow,
-    keepRows: keepRows.slice(-GUARD_MARGINS_MAX_KEEP_ROWS),
-  };
-}
-
-function ruleMarginFromRow(row, key, op) {
-  if (!row || !Array.isArray(row.margins)) return null;
-  const hit = row.margins.find((m) => m && m.k === key && m.op === op);
-  return (hit && typeof hit.margin === 'number' && Number.isFinite(hit.margin)) ? hit.margin : null;
-}
-
-function buildGuardMarginDrift(manifest, runDirAbs, opts = {}) {
-  const rules = Array.isArray(manifest?.guard_metric_rules) ? manifest.guard_metric_rules : [];
-  if (rules.length === 0) return { ok: false, skipped: 'no-rules', compact: null, rows: [] };
-  const incRaw = String(opts.incSha || manifest?.incumbent?.sha || manifest?.baseline_sha || '').slice(0, 12);
-  if (!/^[0-9a-f]{12}$/i.test(incRaw)) {
-    return { ok: false, skipped: 'invalid-inc-sha', compact: null, rows: [] };
-  }
-  const ep = Number(manifest.rubric_epoch ?? 1);
-  const tail = readGuardMarginsTail(runDirAbs, ep);
-  const baseMetrics = opts.baseGuardMetrics ?? manifest?.baseline?.guard_metrics ?? null;
-  const incMetrics = opts.incGuardMetrics ?? manifest?.incumbent?.guard_metrics ?? baseMetrics ?? {};
-  const holdoutMetrics = manifest?.holdout_result?.guard_metrics || null;
-
-  const baseComputed = computeGuardMargins(rules, baseMetrics || {});
-  const incComputed = computeGuardMargins(rules, incMetrics || {});
-  const detailedRows = [];
-  const compactRules = [];
-
-  for (let i = 0; i < incComputed.length; i++) {
-    const ic = incComputed[i];
-    const bc = baseComputed[i];
-    if (ic.op === '==' || ic.op === '!=') continue;
-    let bm = bc?.margin ?? null;
-    if (bm === null && !tail.logTruncated && tail.anchorRow) {
-      bm = ruleMarginFromRow(tail.anchorRow, ic.k, ic.op);
-    }
-    const im = ic.margin;
-    const keepSeries = [];
-    for (const kr of tail.keepRows) {
-      const val = ruleMarginFromRow(kr, ic.k, ic.op);
-      if (val !== null) keepSeries.push(val);
-    }
-    const pts = keepSeries.length;
-    let mm = null;
-    const allWindowVals = [
-      ...(bm !== null ? [bm] : []),
-      ...keepSeries,
-      ...(im !== null ? [im] : []),
-    ];
-    if (allWindowVals.length > 0) {
-      mm = Math.min(...allWindowVals);
-    }
-    const dm = (im !== null && bm !== null) ? (im - bm) : null;
-    const nb = (im !== null) && (
-      (ic.rel !== null && ic.rel <= 0.10) ||
-      (ic.b === 0 && bm !== null && bm > 0 && im <= 0.20 * bm)
-    );
-    let me = false;
-    if (pts >= 3 && dm !== null && dm < -1e-12) {
-      let nonInc = true;
-      for (let j = 1; j < keepSeries.length; j++) {
-        if (keepSeries[j] > keepSeries[j - 1] + 1e-12) {
-          nonInc = false;
-          break;
-        }
-      }
-      me = nonInc;
-    }
-    const w = ((dm !== null && dm < -1e-12 && nb) || me) ? 'ME' : null;
-    const holdoutComparable = !ic.k.includes('.');
-    let hm = null;
-    if (holdoutComparable && holdoutMetrics && typeof holdoutMetrics === 'object') {
-      const hActual = parseNumericMetric(holdoutMetrics[ic.k]);
-      if (hActual !== null && Number.isFinite(ic.b)) {
-        hm = (ic.op === '<=' || ic.op === '<') ? (ic.b - hActual) : (hActual - ic.b);
-      }
-    }
-    detailedRows.push({
-      k: ic.k,
-      op: ic.op,
-      b: roundSig4(ic.b),
-      bm: roundSig4(bm),
-      im: roundSig4(im),
-      mm: roundSig4(mm),
-      dm: roundSig4(dm),
-      pts,
-      me,
-      nb,
-      strict_boundary: Boolean(ic.strict_boundary),
-      holdout_comparable: holdoutComparable,
-      hm: roundSig4(hm),
-      w,
-    });
-    const cr = {
-      k: ic.k,
-      op: ic.op,
-      b: roundSig4(ic.b),
-      ...(bm !== null ? { bm: roundSig4(bm) } : {}),
-      ...(im !== null ? { im: roundSig4(im) } : {}),
-      ...(mm !== null ? { mm: roundSig4(mm) } : {}),
-      ...(dm !== null ? { dm: roundSig4(dm) } : {}),
-      pts,
-      ...(me ? { me: true } : {}),
-      ...(nb ? { nb: true } : {}),
-      ...(hm !== null ? { hm: roundSig4(hm) } : {}),
-      ...(w ? { w } : {}),
-    };
-    compactRules.push(cr);
-  }
-
-  const tot = compactRules.length;
-  compactRules.sort((a, b) => {
-    const wa = a.w ? 1 : 0;
-    const wb = b.w ? 1 : 0;
-    if (wa !== wb) return wb - wa;
-    const nba = a.nb ? 1 : 0;
-    const nbb = b.nb ? 1 : 0;
-    if (nba !== nbb) return nbb - nba;
-    const mea = a.me ? 1 : 0;
-    const meb = b.me ? 1 : 0;
-    if (mea !== meb) return meb - mea;
-    return (a.dm ?? 0) - (b.dm ?? 0);
-  });
-
-  const compact = {
-    ep,
-    n: tail.keepRows.length,
-    inc: incRaw.toLowerCase(),
-    ...(tail.logTruncated ? { log_tr: true } : {}),
-    r: compactRules,
-  };
-  let serialized = JSON.stringify(compact);
-  if (serialized.length > GUARD_MARGIN_DRIFT_MAX_CHARS) {
-    for (const item of compact.r) {
-      delete item.bm;
-      delete item.mm;
-    }
-    serialized = JSON.stringify(compact);
-  }
-  while (serialized.length > GUARD_MARGIN_DRIFT_MAX_CHARS && compact.r.length > 0) {
-    compact.r.pop();
-    compact.tr = true;
-    compact.tot = tot;
-    serialized = JSON.stringify(compact);
-  }
-  return { ok: true, compact, rows: detailedRows, serialized };
-}
-
-function writeGuardMarginDrift(manifest, runDirAbs, opts = {}) {
-  try {
-    if (!Array.isArray(manifest?.guard_metric_rules) || manifest.guard_metric_rules.length === 0) return null;
-    const built = buildGuardMarginDrift(manifest, runDirAbs, opts);
-    if (!built.ok) return null;
-    writeFileAtomic(guardMarginDriftPathForRun(runDirAbs), built.serialized + '\n');
-    return built.compact;
-  } catch {
-    return null;
-  }
 }
 
 function loadRegretStreaks(runDirAbs) {
@@ -3039,7 +2491,9 @@ function printHelp(subcmd) {
     '  regret          Show Directional Regret 3-partition digest: show',
     '  repair-checkout Apply pending 1-shot Soft-HURT repair patch cleanly onto repo or worktree',
     '  repair-abandon  Abandon pending/checked-out 1-shot repair token',
-    '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune',
+    '  stepping-stone  Manage Pareto Stepping-Stone Archive (max 4): add | list | prune | digest',
+    '  probe           Run/list isolated read-only runtime probes under <run_dir>/probes/',
+    '  pareto          Manage native multi-objective Pareto frontier: list | digest | promote',
     '  stage           Manage TS-RSI stage-ledger.json: register | complete | status',
     '  holdout         Track project-level holdout opens: status | record | check',
     '  critic-packet   Generate deterministic audit bundle for Independent Critic',
@@ -4963,9 +4417,10 @@ function performRollback(manifest, opts = {}) {
 function cmdInit(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'init',
-    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds'],
+    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds', 'pareto-metric'],
     allowedKeys: [
       'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
+      'objective', 'pareto-metric',
       'min-delta', 'confirm-min-delta', 'verify', 'confirm', 'confirm-seeds',
       'guard', 'guard-metric', 'protect', 'holdout', 'holdout-cmd', 'holdout-id', 'dataset',
       'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
@@ -4990,6 +4445,21 @@ function cmdInit(argv) {
   const direction = flags.direction || 'higher_is_better';
   if (!['higher_is_better', 'lower_is_better'].includes(direction)) {
     die(`Invalid --direction: ${direction}`);
+  }
+  const objectiveMode = flags.objective !== undefined ? String(flags.objective).trim().toLowerCase() : 'scalar';
+  if (!['scalar', 'pareto'].includes(objectiveMode)) {
+    die(`Invalid --objective: ${flags.objective} (must be scalar or pareto)`, 64);
+  }
+  let paretoObjectives = null;
+  if (objectiveMode === 'pareto') {
+    try {
+      const rawParetoSpecs = splitListValues(flags['pareto-metric'], ',');
+      paretoObjectives = normalizeObjectiveSpecs(flags.metric, direction, rawParetoSpecs);
+    } catch (err) {
+      die(err.message, 64);
+    }
+  } else if (flags['pareto-metric'] && flags['pareto-metric'].length > 0) {
+    die('--pareto-metric requires --objective pareto', 64);
   }
 
   const tier = flags.tier || 'L2_GATED';
@@ -5261,6 +4731,7 @@ function cmdInit(argv) {
     scope,
     metric: flags.metric,
     direction,
+    ...(objectiveMode === 'pareto' ? { objective_mode: 'pareto', objectives: paretoObjectives, pareto_file: PARETO_FRONTIER_FILE } : {}),
     min_delta: Number(flags['min-delta'] ?? 0),
     confirm_min_delta: Number(flags['confirm-min-delta'] ?? 0),
     verify_cmd: flags.verify,
@@ -6108,13 +5579,77 @@ function cmdEvaluate(argv) {
 
   const metric = vParsed.metric;
   const dir = manifest.direction;
+  const isParetoMode = manifest.objective_mode === 'pareto' && Array.isArray(manifest.objectives) && manifest.objectives.length >= 2;
+  const paretoFrontierPath = path.join(runDirAbs, manifest.pareto_file || PARETO_FRONTIER_FILE);
+  let candObjectives = null;
+  let paretoEval = null;
+  if (isParetoMode) {
+    const objRes = extractObjectivesFromEval(vParsed, manifest);
+    if (!objRes.ok) {
+      if (!isBaseline && !noRollback) performRollback(manifest, rollbackOpts);
+      settleEvaluating('exhausted', 'pareto-missing-objectives');
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, '0', 'skip', 'skip', '-', 'metric-error', description]);
+      emitJson({
+        status: 'metric-error',
+        iteration,
+        error: `Missing numeric objectives for pareto mode: ${objRes.missing.join(', ')}`,
+      });
+      process.exit(isBaseline ? 1 : 0);
+    }
+    candObjectives = objRes.objectives;
+  }
   const delta = isBaseline
     ? 0
     : dir === 'lower_is_better'
       ? manifest.incumbent.metric - metric
       : metric - manifest.incumbent.metric;
 
-  if (!isBaseline && (delta <= 0 || delta < manifest.min_delta)) {
+  if (!isBaseline && isParetoMode) {
+    const curFrontier = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
+    paretoEval = evaluateCandidateAgainstFrontier(
+      curFrontier.points,
+      candObjectives,
+      manifest.objectives,
+      manifest.metric,
+      dir,
+      manifest.incumbent?.objectives || null,
+      manifest.min_delta,
+      PARETO_EPS
+    );
+    if (paretoEval.dominated) {
+      if (!noRollback) performRollback(manifest, rollbackOpts);
+      settleEvaluating('exhausted', paretoEval.duplicate ? 'pareto-duplicate' : 'pareto-dominated');
+      maybeRecordSeen('discard');
+      const stage1Items = extractItemScoresFromDiagnostics(vParsed.diagnostics);
+      const regretDigest = recordRejectedRegret(stage1Items);
+      const simUpdate = maybeRecordSim('discard', {
+        metricAfter: metric,
+        deltaVal: delta,
+        currDiagnostics: vParsed.diagnostics,
+      });
+      const loopExtras = finishNonBaselineControl('discard');
+      appendTsvRow(tsvPath, [iteration, nowIso, '-', metric, delta.toFixed(6), 'skip', 'skip', '-', 'discard', description]);
+      emitJson({
+        status: 'discard',
+        pareto_status: paretoEval.duplicate ? 'duplicate' : 'dominated',
+        dominated_by_sha: paretoEval.dominated_by_sha,
+        iteration,
+        metric,
+        incumbent_metric: manifest.incumbent.metric,
+        delta,
+        objectives: candObjectives,
+        diagnostics: vParsed.diagnostics,
+        ...(diffStatsSnapshot ? { diff_stats: diffStatsSnapshot } : {}),
+        ...(consistencyWarnings.length > 0 ? { consistency_warnings: consistencyWarnings } : {}),
+        anti_gaming_warnings: antiGamingWarnings,
+        ...loopExtras,
+        ...(simUpdate ? { sim_update: simUpdate } : {}),
+        ...(simHint ? { sim_hint: simHint } : {}),
+        ...(regretDigest ? { regret_counts: regretDigest.counts } : {}),
+      });
+      process.exit(0);
+    }
+  } else if (!isBaseline && (delta <= 0 || delta < manifest.min_delta)) {
     if (!noRollback) performRollback(manifest, rollbackOpts);
     settleEvaluating('exhausted', 'discard');
     maybeRecordSeen('discard');
@@ -6783,6 +6318,7 @@ function cmdEvaluate(argv) {
     const baseObj = {
       sha: manifest.baseline_sha,
       metric,
+      ...(isParetoMode ? { objectives: candObjectives } : {}),
       confirm_metric: confirmMetric,
       confirm_stats: confirmStats,
       guard_metrics: mergedGuardMetrics,
@@ -6861,6 +6397,20 @@ function cmdEvaluate(argv) {
       baseGuardMetrics: mergedGuardMetrics,
       incGuardMetrics: mergedGuardMetrics,
     });
+    if (isParetoMode) {
+      withFileLock(`${paretoFrontierPath}.lock`, () => {
+        const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
+        const inserted = pruneAndInsertFrontier(doc, {
+          sha: manifest.baseline_sha,
+          iteration: 0,
+          primary_metric: metric,
+          objectives: candObjectives,
+          pareto_ref: null,
+          recorded_at: nowIso,
+        }, manifest.objectives, PARETO_MAX_FRONTIER);
+        saveParetoFrontier(paretoFrontierPath, inserted.doc);
+      }, { label: 'pareto' });
+    }
     appendTsvRow(tsvPath, [0, nowIso, manifest.baseline_sha.slice(0, 12), metric, '0', confirmStatus, 'pass', rulesEval.summary, 'baseline', description]);
     emitJson({
       status: 'baseline',
@@ -6942,6 +6492,57 @@ function cmdEvaluate(argv) {
       commitSha = revRes.stdout.trim();
     }
 
+    if (isParetoMode && paretoEval && !paretoEval.advances_incumbent) {
+      const incSha = manifest.incumbent.sha;
+      const runSlug = sanitizeModuleSlug(path.basename(runDirAbs));
+      const paretoRef = !noCommit ? `refs/autoresearch/pareto/${runSlug}/${commitSha.slice(0, 12)}` : null;
+      if (paretoRef) {
+        runGit(['update-ref', paretoRef, commitSha], manifest.repo_root);
+        runGit(['reset', '--hard', incSha], manifest.repo_root);
+      }
+      let frontierMeta = { frontier_size: 0, dominated_removed: 0 };
+      withFileLock(`${paretoFrontierPath}.lock`, () => {
+        const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
+        const inserted = pruneAndInsertFrontier(doc, {
+          sha: commitSha,
+          iteration,
+          primary_metric: metric,
+          objectives: candObjectives,
+          pareto_ref: paretoRef,
+          axis: axisFlag || null,
+          recorded_at: nowIso,
+        }, manifest.objectives, PARETO_MAX_FRONTIER);
+        saveParetoFrontier(paretoFrontierPath, inserted.doc);
+        frontierMeta = { frontier_size: inserted.frontier_size, dominated_removed: inserted.dominated_removed };
+      }, { label: 'pareto' });
+      settleEvaluating('exhausted', 'pareto-tradeoff', { lockHeld: true });
+      if (releaseStage4RepairLock) releaseStage4RepairLock();
+      const simUpdateTradeoff = maybeRecordSim('keep', {
+        commitSha,
+        metricAfter: metric,
+        deltaVal: delta,
+        confirmVal: confirmMetric,
+        currDiagnostics: vParsed.diagnostics,
+      });
+      appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'pareto-tradeoff', description]);
+      emitJson({
+        ok: true,
+        status: 'pareto-tradeoff',
+        accepted_pareto: true,
+        iteration,
+        pareto_sha: commitSha,
+        pareto_ref: paretoRef,
+        incumbent_sha: incSha,
+        metric,
+        delta,
+        objectives: candObjectives,
+        frontier_size: frontierMeta.frontier_size,
+        dominated_removed: frontierMeta.dominated_removed,
+        ...(simUpdateTradeoff ? { sim_update: simUpdateTradeoff } : {}),
+      });
+      process.exit(0);
+    }
+
     // Write last_diagnostics.json strictly AFTER CAS & commit succeed (prevents rejected/blocked overwrites)
     if (vParsed.diagnostics) {
       writeFileAtomic(
@@ -6953,6 +6554,7 @@ function cmdEvaluate(argv) {
     const nextIncObj = {
       sha: commitSha,
       metric,
+      ...(isParetoMode ? { objectives: candObjectives } : {}),
       confirm_metric: confirmMetric,
       confirm_stats: confirmStats,
       guard_metrics: mergedGuardMetrics,
@@ -7053,6 +6655,23 @@ function cmdEvaluate(argv) {
     incSha: commitSha,
     incGuardMetrics: mergedGuardMetrics,
   });
+  let paretoKeepMeta = null;
+  if (isParetoMode) {
+    withFileLock(`${paretoFrontierPath}.lock`, () => {
+      const doc = loadParetoFrontier(paretoFrontierPath, manifest.objectives);
+      const inserted = pruneAndInsertFrontier(doc, {
+        sha: commitSha,
+        iteration,
+        primary_metric: metric,
+        objectives: candObjectives,
+        pareto_ref: null,
+        axis: axisFlag || null,
+        recorded_at: nowIso,
+      }, manifest.objectives, PARETO_MAX_FRONTIER);
+      saveParetoFrontier(paretoFrontierPath, inserted.doc);
+      paretoKeepMeta = { status: 'keep', frontier_size: inserted.frontier_size, dominated_removed: inserted.dominated_removed };
+    }, { label: 'pareto' });
+  }
   appendTsvRow(tsvPath, [iteration, nowIso, commitSha.slice(0, 12), metric, delta.toFixed(6), confirmStatus, 'pass', rulesEval.summary, 'keep', description]);
 
   emitJson({
@@ -7062,6 +6681,7 @@ function cmdEvaluate(argv) {
     ...(fromSha ? { from_sha: fromSha } : {}),
     metric,
     delta,
+    ...(isParetoMode ? { objectives: candObjectives, pareto: paretoKeepMeta } : {}),
     confirm_metric: confirmMetric,
     confirm_stats: confirmStats,
     guard_metrics: mergedGuardMetrics,
@@ -8254,84 +7874,16 @@ function cmdSim(argv) {
   }
 }
 
-function inferOrthogonalDirection(metricName, explicitDir, sampleVal = null) {
-  if (explicitDir === 'lower' || explicitDir === 'lower_is_better') return 'lower_is_better';
-  if (explicitDir === 'higher' || explicitDir === 'higher_is_better') return 'higher_is_better';
-  const low = String(metricName || '').toLowerCase();
-  if (/(dd|drawdown)/.test(low) && typeof sampleVal === 'number' && sampleVal < 0) {
-    return 'higher_is_better';
-  }
-  if (/(recall|f1|miou|iou|cagr|sharpe|calmar|precision|pass|acc|coverage|score|return)/.test(low)) {
-    return 'higher_is_better';
-  }
-  if (/(dd|drawdown|latency|ms|sec|runtime|error|loss|oversize|partial|fp|fn|nnr|turnover|cost)/.test(low)) {
-    return 'lower_is_better';
-  }
-  return 'higher_is_better';
-}
-
 function parseOrthogonalMetricSpec(rawSpec) {
-  const s = String(rawSpec || '').trim();
-  const eqIdx = s.indexOf('=');
-  if (eqIdx <= 0) {
-    die(`Invalid --orthogonal-metric "${s}". Expected <name>=<num>[:higher|:lower]`);
-  }
-  const name = s.slice(0, eqIdx).trim();
-  const rest = s.slice(eqIdx + 1).trim();
-  const parts = rest.split(':');
-  const numVal = Number(parts[0]);
-  if (!Number.isFinite(numVal)) {
-    die(`Invalid numeric value in --orthogonal-metric "${s}"`);
-  }
-  const direction = inferOrthogonalDirection(name, parts[1] ? parts[1].trim().toLowerCase() : '', numVal);
-  return { name, value: numVal, direction };
+  return parseOrthogonalMetricSpecLib(rawSpec, (msg) => die(msg));
 }
-
-function isStrictlyBetterOrthogonal(candVal, existingVal, direction) {
-  return direction === 'lower_is_better' ? candVal < existingVal : candVal > existingVal;
-}
-
-function loadSteppingStones(archivePath, moduleName) {
-  if (!fs.existsSync(archivePath)) {
-    return {
-      version: '1.0.0',
-      module: moduleName,
-      niche_mode: 'orthogonal',
-      max_capacity: 4,
-      stones: [],
-    };
-  }
-  const raw = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
-  return {
-    version: raw.version || '1.0.0',
-    module: raw.module || moduleName,
-    niche_mode: raw.niche_mode === 'pareto' ? 'pareto' : 'orthogonal',
-    max_capacity: Number.isInteger(raw.max_capacity) ? raw.max_capacity : 4,
-    stones: Array.isArray(raw.stones) ? raw.stones : [],
-  };
-}
-
-function saveSteppingStones(archivePath, archive) {
-  writeJsonAtomic(archivePath, archive);
-}
-
-const DEFAULT_PROTECTED_EVAL_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
-const REPAIR_PATCH_REL_RE = /(?:^|\/)repairs\/.*\.patch$/i;
-const BEHAVIOR_SIG_MAX_BYTES = 1536;
-const BEHAVIOR_SIG_MAX_FAILED_HASHES = 64;
-const BEHAVIOR_SIG_MAX_BUCKETS = 8;
-const STEPPING_STONE_DIGEST_MAX_CHARS = 1200;
 
 function isProtectedEvalPath(relOrName) {
-  const norm = toPosix(relOrName);
-  if (!norm) return false;
-  if (DEFAULT_PROTECTED_EVAL_RE.test(norm)) return true;
-  const extraRaw = String(process.env.AR_PROTECTED_PATTERNS || '').trim();
-  if (extraRaw) {
-    const extras = extraRaw.split(',').map((s) => s.trim()).filter(Boolean);
-    if (extras.length > 0 && matchesHoldout(norm, extras)) return true;
-  }
-  return false;
+  return isProtectedEvalPathLib(relOrName, matchesHoldout);
+}
+
+function buildBehaviorSig(diagJson) {
+  return buildBehaviorSigLib(diagJson, extractItemScoresFromDiagnostics);
 }
 
 function assertSafeInputJsonPath(manifest, rawPath, code, maxBytes) {
@@ -8371,246 +7923,6 @@ function assertSafeInputJsonPath(manifest, rawPath, code, maxBytes) {
   } catch {
     deny(`${code}: input file is not valid JSON`);
   }
-}
-
-function shortSha12(raw) {
-  return crypto.createHash('sha256').update(String(raw)).digest('hex').slice(0, 12);
-}
-
-function round4Plain(v) {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
-  return Number(v.toFixed(4));
-}
-
-function buildBehaviorSig(diagJson) {
-  const empty = {
-    basis: 'none',
-    weight_basis: null,
-    bucket_hashes: {},
-    other_mass: 0,
-    failed_hash_set: [],
-    failed_truncated: false,
-    failed_basis_complete: false,
-    indeterminate_count: 0,
-    failed_count: 0,
-    total_count: 0,
-  };
-  if (!diagJson || typeof diagJson !== 'object' || Array.isArray(diagJson)) return empty;
-
-  const sig = { ...empty, bucket_hashes: {}, failed_hash_set: [] };
-  const itemInfo = extractItemScoresFromDiagnostics(diagJson);
-  if (itemInfo && itemInfo.present && !itemInfo.exceededCap && !itemInfo.hasDuplicateId && itemInfo.items.length > 0) {
-    const hasDeterminate = itemInfo.items.some((it) => it.passed !== null && typeof it.passed === 'boolean');
-    if (hasDeterminate) {
-      let indeterminateCount = 0;
-      const failedHashes = [];
-      for (const it of itemInfo.items) {
-        if (it.passed === false) failedHashes.push(shortSha12(it.id));
-        else if (it.passed === null || typeof it.passed !== 'boolean') indeterminateCount += 1;
-      }
-      failedHashes.sort();
-      const truncated = failedHashes.length > BEHAVIOR_SIG_MAX_FAILED_HASHES;
-      sig.basis = itemInfo.source === 'case_outcomes' ? 'case_outcomes' : 'item_scores';
-      sig.failed_hash_set = failedHashes.slice(0, BEHAVIOR_SIG_MAX_FAILED_HASHES);
-      sig.failed_truncated = truncated;
-      sig.failed_basis_complete = indeterminateCount === 0;
-      sig.indeterminate_count = indeterminateCount;
-      sig.failed_count = failedHashes.length;
-      sig.total_count = itemInfo.items.length;
-    }
-  }
-
-  const rawBuckets = Array.isArray(diagJson.top_error_buckets) ? diagJson.top_error_buckets : [];
-  if (rawBuckets.length > 0) {
-    const weightKeys = ['share', 'count', 'value'];
-    let chosenBasis = null;
-    for (const wk of weightKeys) {
-      const valid = rawBuckets.every((b) => (
-        b && typeof b === 'object' &&
-        typeof b[wk] === 'number' && Number.isFinite(b[wk]) && b[wk] >= 0
-      ));
-      if (valid) {
-        chosenBasis = wk;
-        break;
-      }
-    }
-    if (chosenBasis) {
-      let sumAll = 0;
-      const entries = [];
-      for (const b of rawBuckets) {
-        const w = b[chosenBasis];
-        const name = String(b.bucket || b.name || '').trim();
-        if (!name) continue;
-        sumAll += w;
-        entries.push({ h: `b_${shortSha12(name)}`, w });
-      }
-      if (sumAll > 0 && (chosenBasis !== 'share' || sumAll <= 1 + 1e-6)) {
-        const merged = new Map();
-        for (const e of entries) merged.set(e.h, (merged.get(e.h) || 0) + e.w);
-        const sorted = Array.from(merged.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
-        const top = sorted.slice(0, BEHAVIOR_SIG_MAX_BUCKETS);
-        const bucketHashes = {};
-        let topSum = 0;
-        const scale = chosenBasis === 'share'
-          ? (sumAll > 1 ? (1 / sumAll) : 1)
-          : (1 / sumAll);
-        for (const [h, w] of top) {
-          const p = round4Plain(w * scale);
-          bucketHashes[h] = p;
-          topSum += p;
-        }
-        sig.other_mass = round4Plain(Math.max(0, 1 - topSum));
-        sig.weight_basis = chosenBasis;
-        sig.bucket_hashes = bucketHashes;
-        if (sig.basis === 'none') sig.basis = 'top_error_buckets';
-      }
-    }
-  }
-
-  let serialized = JSON.stringify(sig);
-  while (serialized.length > BEHAVIOR_SIG_MAX_BYTES && sig.failed_hash_set.length > 0) {
-    sig.failed_hash_set.pop();
-    sig.failed_truncated = true;
-    serialized = JSON.stringify(sig);
-  }
-  while (serialized.length > BEHAVIOR_SIG_MAX_BYTES && Object.keys(sig.bucket_hashes).length > 0) {
-    const keys = Object.keys(sig.bucket_hashes);
-    const lastK = keys[keys.length - 1];
-    sig.other_mass = round4Plain(Math.min(1, sig.other_mass + (sig.bucket_hashes[lastK] || 0)));
-    delete sig.bucket_hashes[lastK];
-    serialized = JSON.stringify(sig);
-  }
-  return sig;
-}
-
-function stoneComplementarity(a, b) {
-  const sa = a?.behavior_sig;
-  const sb = b?.behavior_sig;
-  if (!sa || !sb) return null;
-  if (
-    sa.failed_basis_complete && !sa.failed_truncated && Array.isArray(sa.failed_hash_set) && sa.failed_hash_set.length > 0 &&
-    sb.failed_basis_complete && !sb.failed_truncated && Array.isArray(sb.failed_hash_set) && sb.failed_hash_set.length > 0
-  ) {
-    const setA = new Set(sa.failed_hash_set);
-    const setB = new Set(sb.failed_hash_set);
-    let inter = 0;
-    for (const h of setA) if (setB.has(h)) inter += 1;
-    const union = setA.size + setB.size - inter;
-    return union > 0 ? round4Plain(1 - inter / union) : null;
-  }
-  const ba = sa.bucket_hashes && typeof sa.bucket_hashes === 'object' ? sa.bucket_hashes : {};
-  const bb = sb.bucket_hashes && typeof sb.bucket_hashes === 'object' ? sb.bucket_hashes : {};
-  const keysA = Object.keys(ba);
-  const keysB = Object.keys(bb);
-  if (keysA.length > 0 && keysB.length > 0 && sa.weight_basis && sa.weight_basis === sb.weight_basis) {
-    const allKeys = new Set([...keysA, ...keysB]);
-    let l1 = 0;
-    for (const k of allKeys) l1 += Math.abs((ba[k] || 0) - (bb[k] || 0));
-    l1 += Math.abs((sa.other_mass || 0) - (sb.other_mass || 0));
-    return round4Plain(Math.max(0, Math.min(1, 0.5 * l1)));
-  }
-  return null;
-}
-
-function stoneBucketOverlap(a, b) {
-  const ba = a?.behavior_sig?.bucket_hashes;
-  const bb = b?.behavior_sig?.bucket_hashes;
-  if (!ba || !bb || !a.behavior_sig.weight_basis || a.behavior_sig.weight_basis !== b.behavior_sig.weight_basis) return null;
-  const keysA = Object.keys(ba);
-  const keysB = Object.keys(bb);
-  if (keysA.length === 0 || keysB.length === 0) return null;
-  const allKeys = new Set([...keysA, ...keysB]);
-  let overlap = 0;
-  for (const k of allKeys) overlap += Math.min(ba[k] || 0, bb[k] || 0);
-  overlap += Math.min(a.behavior_sig.other_mass || 0, b.behavior_sig.other_mass || 0);
-  return round4Plain(Math.max(0, Math.min(1, overlap)));
-}
-
-function normPrimaryForDirection(val, direction) {
-  return direction === 'lower_is_better' ? -Number(val) : Number(val);
-}
-
-function normOrthForDirection(val, orthDir) {
-  return orthDir === 'lower_is_better' ? -Number(val) : Number(val);
-}
-
-function paretoDominates(a, b, primaryDir) {
-  const pa = normPrimaryForDirection(a.primary_metric, primaryDir);
-  const pb = normPrimaryForDirection(b.primary_metric, primaryDir);
-  const oa = normOrthForDirection(a.orthogonal_metric_value, a.orthogonal_direction);
-  const ob = normOrthForDirection(b.orthogonal_metric_value, b.orthogonal_direction);
-  const noWorse = pa >= pb - 1e-12 && oa >= ob - 1e-12;
-  const strictlyBetter = pa > pb + 1e-12 || oa > ob + 1e-12;
-  return noWorse && strictlyBetter;
-}
-
-function computeDisjointStonePairs(stones) {
-  const pairs = [];
-  for (let i = 0; i < stones.length; i += 1) {
-    for (let j = i + 1; j < stones.length; j += 1) {
-      const fA = new Set(stones[i].files || []);
-      const fB = stones[j].files || [];
-      const overlaps = fB.filter((f) => fA.has(f));
-      pairs.push({
-        a: stones[i].sha,
-        b: stones[j].sha,
-        axes: [stones[i].axis, stones[j].axis],
-        disjoint: overlaps.length === 0 && (fA.size > 0 || fB.length > 0),
-        overlapping_files: overlaps,
-        behavior_complementarity: stoneComplementarity(stones[i], stones[j]),
-        bucket_overlap: stoneBucketOverlap(stones[i], stones[j]),
-      });
-    }
-  }
-  return pairs;
-}
-
-function estimateCjkTokens(text) {
-  let cjk = 0;
-  let other = 0;
-  for (const ch of String(text || '')) {
-    const cp = ch.codePointAt(0);
-    if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0xac00 && cp <= 0xd7af)) {
-      cjk += 1;
-    } else {
-      other += 1;
-    }
-  }
-  return Math.ceil(cjk * 1.5 + other * 0.25);
-}
-
-function buildSteppingStoneDigest(archive, maxTokens = 300) {
-  const stones = Array.isArray(archive?.stones) ? archive.stones.slice(0, 4) : [];
-  if (stones.length === 0) return '';
-  const maxChars = Math.min(STEPPING_STONE_DIGEST_MAX_CHARS, Math.max(120, Math.floor(maxTokens * 4)));
-  const pairs = computeDisjointStonePairs(stones)
-    .sort((a, b) => {
-      const da = a.disjoint ? 1 : 0;
-      const db = b.disjoint ? 1 : 0;
-      if (da !== db) return db - da;
-      const ca = a.behavior_complementarity ?? -1;
-      const cb = b.behavior_complementarity ?? -1;
-      return cb - ca;
-    })
-    .slice(0, 3);
-  const lines = ['Stepping-Stone Digest (Advisory only; single-writer incumbent_sha):'];
-  for (const s of stones) {
-    const shortSum = String(s.summary || '').slice(0, 40);
-    lines.push(`- ${String(s.sha).slice(0, 12)} [${s.axis}] m=${s.primary_metric} ${s.orthogonal_metric_name}=${s.orthogonal_metric_value} ${shortSum}`);
-  }
-  if (pairs.length > 0) {
-    lines.push('Pairs:');
-    for (const p of pairs) {
-      const compStr = p.behavior_complementarity !== null ? `comp=${p.behavior_complementarity}` : 'comp=na';
-      lines.push(`- ${String(p.a).slice(0, 8)}+${String(p.b).slice(0, 8)} disjoint=${p.disjoint} ${compStr}`);
-    }
-  }
-  let out = lines.join('\n');
-  if (out.length > maxChars) out = out.slice(0, Math.max(0, maxChars - 3)) + '...';
-  while (estimateCjkTokens(out) > maxTokens && out.length > 40) {
-    out = out.slice(0, out.length - 16) + '...';
-  }
-  return out;
 }
 
 function cmdSteppingStone(argv) {
@@ -10020,6 +9332,17 @@ function cmdCriticPacket(argv) {
       const ex = buildContrastExcerpt(readJsonFileOrNull(simPathForManifest(manifest)), manifest.run_dir, 400);
       return ex ? { contrast_excerpt: ex } : {};
     })(),
+    ...(() => {
+      const pe = buildProbesDigest(runDirAbs, 600);
+      return pe ? { probes_excerpt: pe } : {};
+    })(),
+    ...(() => {
+      if (manifest.objective_mode !== 'pareto') return {};
+      const fp = path.join(runDirAbs, manifest.pareto_file || PARETO_FRONTIER_FILE);
+      if (!fs.existsSync(fp)) return {};
+      const pf = buildParetoDigest(loadParetoFrontier(fp, manifest.objectives || []), 600);
+      return pf ? { pareto_frontier_excerpt: pf } : {};
+    })(),
   });
 }
 
@@ -10342,6 +9665,18 @@ function generateBrief(manifest, opts = {}) {
       linesOut.push(`- **Recommendation**: ${critic.recommendation}`);
     }
   }
+  if (manifest.objective_mode === 'pareto') {
+    const fp = path.join(runDirAbs, manifest.pareto_file || PARETO_FRONTIER_FILE);
+    if (fs.existsSync(fp)) {
+      const pf = buildParetoDigest(loadParetoFrontier(fp, manifest.objectives || []), 600);
+      if (pf) {
+        linesOut.push('');
+        linesOut.push('## Pareto Frontier Summary');
+        linesOut.push('');
+        linesOut.push(`\`\`\`json\n${pf}\n\`\`\``);
+      }
+    }
+  }
   linesOut.push('');
   linesOut.push('## 5. Human Sign-Off Actions (Manual Only — RSI Never Auto-Merges)');
   linesOut.push('');
@@ -10475,6 +9810,173 @@ function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
     deletedInIncumbent,
     allChanged: Array.from(new Set([...presentInBoth, ...addedInIncumbent, ...deletedInIncumbent])),
   };
+}
+
+function cmdProbe(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    console.log('Usage: rsi-gate.mjs probe {run|list|digest} --manifest <path> [options]');
+    process.exit(0);
+  }
+  const allowedByAction = {
+    run: ['manifest', 'name', 'cmd', 'timeout', 'axis', 'problem-id', 'note'],
+    list: ['manifest'],
+    digest: ['manifest', 'max-chars'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown probe subcommand: ${action}. Expected run|list|digest`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `probe ${action}`,
+    allowedKeys: allowedByAction[action],
+  });
+  if (!flags.manifest) die('--manifest is required');
+  const { manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+
+  if (action === 'list') {
+    const idx = loadProbesIndex(runDirAbs);
+    emitJson({ ok: true, probes_count: idx.probes.length, probes: idx.probes });
+    return;
+  }
+  if (action === 'digest') {
+    const maxChars = flags['max-chars'] !== undefined ? Math.min(1200, Math.max(80, Number(flags['max-chars']))) : 600;
+    const digest = buildProbesDigest(runDirAbs, maxChars);
+    console.log(digest || '_No isolated probes recorded._');
+    return;
+  }
+  if (!flags.name || !flags.cmd) die('--name and --cmd are required for probe run');
+  const res = runIsolatedProbe(
+    manifest,
+    runDirAbs,
+    {
+      name: flags.name,
+      cmd: flags.cmd,
+      timeout: flags.timeout,
+      axis: flags.axis,
+      problemId: flags['problem-id'],
+      note: flags.note,
+    },
+    {
+      screenCommandJs,
+      matchesHoldout,
+      extractCommandFileRefs,
+      gitStatusPorcelain,
+      runShellCmd,
+      tryExtractBalancedJson,
+      appendTsvRow,
+      sanitizeTsvCell,
+    }
+  );
+  emitJson(res.payload);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
+}
+
+function cmdPareto(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    console.log('Usage: rsi-gate.mjs pareto {list|digest|promote} --manifest <path> [options]');
+    process.exit(0);
+  }
+  const allowedByAction = {
+    list: ['manifest'],
+    digest: ['manifest', 'max-chars'],
+    promote: ['manifest', 'sha', 'allow-dirty'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown pareto subcommand: ${action}. Expected list|digest|promote`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `pareto ${action}`,
+    allowedKeys: allowedByAction[action],
+    booleanKeys: ['allow-dirty', 'pretty', 'help'],
+  });
+  if (!flags.manifest) die('--manifest is required');
+  const { manifestPath, manifest } = loadManifest(flags.manifest);
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const frontierPath = path.join(runDirAbs, manifest.pareto_file || PARETO_FRONTIER_FILE);
+
+  if (action === 'list') {
+    const doc = loadParetoFrontier(frontierPath, manifest.objectives || []);
+    const knee = computeParetoKnee(doc.points, doc.objectives);
+    emitJson({
+      ok: true,
+      objective_mode: manifest.objective_mode || 'scalar',
+      objectives: doc.objectives,
+      points: doc.points,
+      frontier_size: doc.points.length,
+      knee,
+    });
+    return;
+  }
+  if (action === 'digest') {
+    const maxChars = flags['max-chars'] !== undefined ? Math.min(1200, Math.max(80, Number(flags['max-chars']))) : 800;
+    const doc = loadParetoFrontier(frontierPath, manifest.objectives || []);
+    console.log(buildParetoDigest(doc, maxChars) || '_No pareto frontier points recorded._');
+    return;
+  }
+  if (manifest.status === 'closed' || manifest.closed_at) {
+    emitJson({ ok: false, reason: 'run_already_closed', error: 'Cannot promote pareto point on a closed RSI run.' });
+    process.exit(3);
+  }
+  if (manifest.objective_mode !== 'pareto') {
+    die('pareto promote requires a run initialized with --objective pareto', 64);
+  }
+  const rawSha = String(flags.sha || '').trim().toLowerCase();
+  if (!rawSha) die('--sha is required for pareto promote');
+  const doc = loadParetoFrontier(frontierPath, manifest.objectives || []);
+  const target = doc.points.find((p) => p && typeof p.sha === 'string' && p.sha.toLowerCase().startsWith(rawSha));
+  if (!target) {
+    emitJson({ ok: false, reason: 'pareto_point_not_found', error: `No frontier point matching --sha ${rawSha}` });
+    process.exit(3);
+  }
+  const existsRes = runGit(['cat-file', '-e', `${target.sha}^{commit}`], manifest.repo_root);
+  if (existsRes.status !== 0) {
+    emitJson({ ok: false, reason: 'pareto_commit_missing', error: `Git commit missing for ${target.sha}` });
+    process.exit(3);
+  }
+  if (!flags['allow-dirty']) {
+    const gs = gitStatusPorcelain(manifest.repo_root);
+    if (gs.trackedChanged.length > 0) {
+      emitJson({ ok: false, reason: 'dirty_worktree', error: 'Working tree has tracked changes; commit/stash or pass --allow-dirty.' });
+      process.exit(3);
+    }
+  }
+  const resetRes = runGit(['reset', '--hard', target.sha], manifest.repo_root);
+  if (resetRes.status !== 0) {
+    emitJson({ ok: false, reason: 'git_reset_failed', error: (resetRes.stderr || '').trim() });
+    process.exit(1);
+  }
+  const nowIso = new Date().toISOString();
+  updateManifestAtomic(manifestPath, (fresh) => {
+    fresh.incumbent = {
+      ...(fresh.incumbent || {}),
+      sha: target.sha,
+      metric: target.primary_metric,
+      objectives: target.objectives,
+      iteration: target.iteration ?? fresh.incumbent?.iteration ?? 0,
+      timestamp: nowIso,
+    };
+  });
+  const tsvPath = path.join(runDirAbs, 'rsi-results.tsv');
+  appendTsvRow(tsvPath, [
+    target.iteration ?? '-',
+    nowIso,
+    target.sha.slice(0, 12),
+    target.primary_metric,
+    '0',
+    '-',
+    'pass',
+    '-',
+    'pareto-promote',
+    `promoted frontier point ${target.sha.slice(0, 12)}`,
+  ]);
+  emitJson({
+    ok: true,
+    promoted_sha: target.sha,
+    metric: target.primary_metric,
+    objectives: target.objectives,
+  });
 }
 
 function cmdFinalize(argv) {
@@ -11620,6 +11122,12 @@ switch (subcmd) {
     break;
   case 'stepping-stone':
     cmdSteppingStone(rest);
+    break;
+  case 'probe':
+    cmdProbe(rest);
+    break;
+  case 'pareto':
+    cmdPareto(rest);
     break;
   case 'stage':
     cmdStage(rest);

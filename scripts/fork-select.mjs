@@ -124,7 +124,8 @@ function usage() {
     'Usage:\n' +
     '  fork-select.mjs plan-branches [--iterations N] [--forks K] [--guided R] [--guided-history <tsv>] [--alpha A] [--shared-resource]\n' +
     '  fork-select.mjs select <results.json> --incumbent <num> [--direction higher_is_better|lower_is_better]\n' +
-    '  fork-select.mjs confirm-seeds <seeds.json> --incumbent <num> [--direction higher_is_better|lower_is_better] [--min-delta D]'
+    '  fork-select.mjs confirm-seeds <seeds.json> --incumbent <num> [--direction higher_is_better|lower_is_better] [--min-delta D]\n' +
+    '  fork-select.mjs select-pareto <results.json> --objectives <name:dir,name:dir,...> [--frontier <pareto-frontier.json>]'
   );
   process.exit(2);
 }
@@ -367,6 +368,141 @@ function confirmSeeds(seedsPath, flags) {
   };
 }
 
+function parseObjectivesFlag(raw) {
+  const parts = String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > 4) {
+    throw new Error(`--objectives requires 2..4 comma-separated <name>:<higher_is_better|lower_is_better> specs (got ${parts.length})`);
+  }
+  const seen = new Set();
+  const specs = [];
+  for (const p of parts) {
+    const idx = p.indexOf(':');
+    if (idx <= 0) throw new Error(`Invalid objective spec "${p}"`);
+    const name = p.slice(0, idx).trim();
+    const rawDir = p.slice(idx + 1).trim().toLowerCase();
+    const direction = (rawDir === 'lower' || rawDir === 'lower_is_better')
+      ? 'lower_is_better'
+      : ((rawDir === 'higher' || rawDir === 'higher_is_better') ? 'higher_is_better' : null);
+    if (!name || !direction) throw new Error(`Invalid objective direction in "${p}"`);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    specs.push({ name, direction });
+  }
+  if (specs.length < 2) throw new Error('--objectives requires at least 2 unique objectives');
+  return specs;
+}
+
+function normObjVal(v, dir) {
+  return dir === 'lower_is_better' ? -Number(v) : Number(v);
+}
+
+function dominatesObj(a, b, specs, eps = 1e-9) {
+  let strict = false;
+  for (const s of specs) {
+    const av = normObjVal(a?.[s.name], s.direction);
+    const bv = normObjVal(b?.[s.name], s.direction);
+    if (!Number.isFinite(av) || !Number.isFinite(bv)) return false;
+    if (av < bv - eps) return false;
+    if (av > bv + eps) strict = true;
+  }
+  return strict;
+}
+
+function eqObj(a, b, specs, eps = 1e-9) {
+  for (const s of specs) {
+    const av = Number(a?.[s.name]);
+    const bv = Number(b?.[s.name]);
+    if (!Number.isFinite(av) || !Number.isFinite(bv) || Math.abs(av - bv) > eps) return false;
+  }
+  return true;
+}
+
+function selectPareto(resultsPath, flags) {
+  if (!flags.objectives) throw new Error('Missing required --objectives');
+  const specs = parseObjectivesFlag(flags.objectives);
+  const raw = JSON.parse(fs.readFileSync(path.resolve(resultsPath), 'utf8'));
+  const items = Array.isArray(raw) ? raw : (Array.isArray(raw?.branches) ? raw.branches : (Array.isArray(raw?.results) ? raw.results : null));
+  if (!items) throw new Error('results.json must be an array or contain branches[]/results[]');
+
+  let frontierPoints = [];
+  if (flags.frontier) {
+    const fRaw = JSON.parse(fs.readFileSync(path.resolve(flags.frontier), 'utf8'));
+    frontierPoints = Array.isArray(fRaw?.points) ? fRaw.points : (Array.isArray(fRaw) ? fRaw : []);
+  }
+
+  const valid = [];
+  const rejected = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const id = item.branch_id || item.id || item.name || 'unknown';
+    if (item.failed === true || item.guard_passed === false || item.status === 'crash' || item.status === 'guard-fail') {
+      rejected.push({ id, reason: item.failed ? 'failed' : (item.guard_passed === false ? 'guard-fail' : item.status) });
+      continue;
+    }
+    const obj = item.objectives && typeof item.objectives === 'object' ? item.objectives : null;
+    if (!obj || specs.some((s) => typeof obj[s.name] !== 'number' || !Number.isFinite(obj[s.name]))) {
+      rejected.push({ id, reason: 'missing-objectives' });
+      continue;
+    }
+    valid.push({ ...item, id, objectives: obj });
+  }
+
+  const nonDominated = [];
+  const dominated = [];
+  for (let i = 0; i < valid.length; i += 1) {
+    const c = valid[i];
+    const domByFrontier = frontierPoints.find((fp) => fp && fp.objectives && (dominatesObj(fp.objectives, c.objectives, specs) || eqObj(fp.objectives, c.objectives, specs)));
+    if (domByFrontier) {
+      dominated.push({ id: c.id, dominated_by: domByFrontier.sha || 'frontier', objectives: c.objectives });
+      continue;
+    }
+    const domByPeer = valid.find((p, j) => j !== i && (dominatesObj(p.objectives, c.objectives, specs) || (eqObj(p.objectives, c.objectives, specs) && j < i)));
+    if (domByPeer) {
+      dominated.push({ id: c.id, dominated_by: domByPeer.id, objectives: c.objectives });
+      continue;
+    }
+    nonDominated.push(c);
+  }
+
+  let knee = null;
+  if (nonDominated.length === 1) {
+    knee = nonDominated[0];
+  } else if (nonDominated.length > 1) {
+    const bounds = {};
+    for (const s of specs) {
+      const vals = nonDominated.map((p) => normObjVal(p.objectives[s.name], s.direction));
+      bounds[s.name] = { min: Math.min(...vals), max: Math.max(...vals) };
+    }
+    let bestMin = -Infinity;
+    let bestSum = -Infinity;
+    for (const pt of nonDominated) {
+      let minN = Infinity;
+      let sumN = 0;
+      for (const s of specs) {
+        const { min, max } = bounds[s.name];
+        const nv = max > min ? (normObjVal(pt.objectives[s.name], s.direction) - min) / (max - min) : 1;
+        if (nv < minN) minN = nv;
+        sumN += nv;
+      }
+      if (minN > bestMin + 1e-12 || (Math.abs(minN - bestMin) <= 1e-12 && sumN > bestSum + 1e-12)) {
+        knee = pt;
+        bestMin = minN;
+        bestSum = sumN;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    objectives: specs,
+    non_dominated: nonDominated,
+    dominated,
+    rejected,
+    knee,
+    frontier_gain_count: nonDominated.length,
+  };
+}
+
 try {
   const args = process.argv.slice(2);
   if (args.length < 1) usage();
@@ -381,6 +517,9 @@ try {
   } else if (cmd === 'confirm-seeds') {
     if (positional.length !== 1) usage();
     process.stdout.write(JSON.stringify(confirmSeeds(positional[0], flags), null, 2) + '\n');
+  } else if (cmd === 'select-pareto') {
+    if (positional.length !== 1) usage();
+    process.stdout.write(JSON.stringify(selectPareto(positional[0], flags), null, 2) + '\n');
   } else {
     usage();
   }

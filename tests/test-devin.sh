@@ -594,6 +594,11 @@ assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/fork-select.mjs\" plan-branches --guided-history holdout/hist.tsv")" "SF-12: devin blocks canonical fork-select --guided-history holdout"
 assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=true")" "SF-12: devin blocks canonical learnings consolidate --apply=true"
 assert_eq '{}' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/learnings.mjs\" consolidate autoresearch/LEARNINGS.md --apply=false")" "SF-12: devin allows canonical learnings consolidate --apply=false"
+# Wave 3: Devin blocks probe result & pareto-frontier writes, blocks pareto promote, and blocks holdout probe cmd
+assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s","tool_input":{"file_path":"%s/autoresearch/rsi-dw21/probes/p1.result.json","content":"{}"}}' "$DEVIN_W21" "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "Wave 3: devin blocks write to probes/p1.result.json"
+assert_contains '"decision":"block"' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"write","cwd":"%s","tool_input":{"file_path":"%s/autoresearch/rsi-dw21/pareto-frontier.json","content":"{}"}}' "$DEVIN_W21" "$DEVIN_W21" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)" "Wave 3: devin blocks write to pareto-frontier.json"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" pareto promote --manifest autoresearch/rsi-dw21/rsi-manifest.json --sha abcdef123456")" "Wave 3: devin blocks pareto promote"
+assert_contains '"decision":"block"' "$(run_devin_cmd "$DEVIN_W21" "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" probe run --manifest autoresearch/rsi-dw21/rsi-manifest.json --name p1 --cmd \"cat holdout/sealed.json\"")" "Wave 3: devin blocks probe run --cmd reading holdout"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi
