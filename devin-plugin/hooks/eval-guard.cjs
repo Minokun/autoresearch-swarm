@@ -15,6 +15,7 @@ const {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  findActiveRuns,
   shellSegments,
   shellSegmentsWithEnv,
   extractToolPaths,
@@ -44,7 +45,12 @@ const CONTROL_PLANE_FILES = new Set([
   'eval-amendments.json',
   'guard-margins.jsonl',
   'guard-margin-drift.json',
-  'pareto-frontier.json'
+  'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -66,7 +72,12 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'eval-amendments.json',
   'guard-margins.jsonl',
   'guard-margin-drift.json',
-  'pareto-frontier.json'
+  'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json'
 ]);
 
 function isProbeResultRel(rel) {
@@ -1095,6 +1106,23 @@ function isPathLike(cand, cwd, manifest) {
   return false;
 }
 
+function hasStrictTruthyFlag(args, name) {
+  const exact = `--${name}`;
+  const prefix = `--${name}=`;
+  let val = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === exact) {
+      val = true;
+    } else if (a.startsWith(prefix)) {
+      const raw = a.slice(prefix.length).trim().toLowerCase();
+      val = raw === 'true' || raw === '1';
+    }
+  }
+  return val;
+}
+
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
   if (pos.includes('sync-incumbent')) return true;
@@ -1102,6 +1130,19 @@ function hasPrivilegedRsiSubcommand(pos) {
   if (amendIdx !== -1 && pos.indexOf('apply', amendIdx + 1) !== -1) return true;
   const paretoIdx = pos.indexOf('pareto');
   if (paretoIdx !== -1 && pos[paretoIdx + 1] === 'promote') return true;
+  const contractIdx = pos.indexOf('contract');
+  if (contractIdx !== -1 && (pos[contractIdx + 1] === 'amend' || pos[contractIdx + 1] === 'amend-tools')) return true;
+  return false;
+}
+
+function hasPrivilegedRsiFlag(cliName, subcommand, cliArgs) {
+  if (!Array.isArray(cliArgs) || cliArgs.length === 0) return false;
+  if (cliName === 'rsi-gate.mjs') {
+    if (hasStrictTruthyFlag(cliArgs, 'ack-eval-audit-bypass')) return true;
+    if ((subcommand === 'finalize' || (subcommand === 'sim' && cliArgs[1] === 'publish')) && hasStrictTruthyFlag(cliArgs, 'force')) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1145,6 +1186,7 @@ function extractInlineCodesFromArgs(args) {
 }
 
 function readOpenManifest(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
   const manifestPath = path.join(activeDir, 'rsi-manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
   try {
@@ -1337,20 +1379,178 @@ function normalizeRunDirRel(manifest, repoRoot) {
   return toPosix(raw);
 }
 
-function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
+const ALL_RUN_DIR_RE = /^autoresearch\/[^/]+\//;
+const BUILTIN_AUTORESEARCH_SKILL_RE = /^(autoresearch:)?autoresearch(:|$)/i;
+
+function readOpenContract(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
+  const contractPath = path.join(activeDir, 'outcome-contract.json');
+  if (!fs.existsSync(contractPath)) return null;
+  try {
+    const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return { _corrupt: true };
+    if (c.status === 'closed') return null;
+    return c;
+  } catch {
+    return { _corrupt: true };
+  }
+}
+
+function readOpenManifest(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
   const manifestPath = path.join(activeDir, 'rsi-manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
-
-  let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!m || m.status === 'closed' || m.closed_at) return null;
+    return m;
   } catch {
     return null;
   }
+}
 
-  if (manifest.status === 'closed' || manifest.closed_at) {
-    return null;
+function checkControlPlaneGuard(cwd, toolName, targetPath, activeRuns) {
+  const isRead = toolName === 'read' || READ_TOOLS.has(toolName);
+  const isWrite = toolName === 'write' || WRITE_TOOLS.has(toolName);
+  if (!isRead && !isWrite) return null;
+  const wtCtx = resolveGitWorktreeContext(cwd);
+  const roots = [realpathSafe(cwd)];
+  if (wtCtx && wtCtx.originRepoRoot && !roots.includes(wtCtx.originRepoRoot)) roots.push(wtCtx.originRepoRoot);
+  if (wtCtx && wtCtx.worktreeRoot && !roots.includes(wtCtx.worktreeRoot)) roots.push(wtCtx.worktreeRoot);
+  const absTarget = path.isAbsolute(targetPath)
+    ? realpathSafe(targetPath)
+    : realpathSafe(path.resolve(cwd, targetPath));
+  if (isWrite) {
+    for (const rootDir of roots) {
+      if (!isInsideDir(absTarget, rootDir)) continue;
+      const rel = toPosix(path.relative(rootDir, absTarget));
+      if (rel === 'autoresearch/external-caps-policy.json') {
+        return { action: 'block', reason: "Autoresearch control-plane guard: 'autoresearch/external-caps-policy.json' is user-owned and read-only to agents." };
+      }
+      if (rel === 'autoresearch/holdout-ledger.json') {
+        return { action: 'block', reason: "Autoresearch control-plane guard: 'autoresearch/holdout-ledger.json' is managed exclusively by rsi-gate.mjs." };
+      }
+      if (rel === 'autoresearch/sim' || rel.startsWith('autoresearch/sim/')) {
+        return { action: 'block', reason: `Autoresearch SIM-guard: '${rel}' is managed exclusively by 'rsi-gate.mjs sim publish'.` };
+      }
+      if (rel === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(rel)) {
+        return { action: 'block', reason: `Autoresearch control-plane guard: '${rel}' is managed exclusively by 'learnings.mjs'.` };
+      }
+      const m = rel.match(ALL_RUN_DIR_RE);
+      if (m) {
+        const base = path.posix.basename(rel);
+        const sibRel = rel.slice(m[0].length);
+        if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel) || isProbeResultRel(sibRel)) {
+          return { action: 'block', reason: `Autoresearch RSI control-plane guard: '${rel}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs / route-planner.mjs and cannot be hand-edited.` };
+        }
+      }
+    }
   }
+  if (isRead && Array.isArray(activeRuns) && activeRuns.length > 0) {
+    for (const ar of activeRuns) {
+      if (!ar || !ar.dir) continue;
+      const c = readOpenContract(ar.dir);
+      if (!c || c._corrupt) continue;
+      for (const rootDir of roots) {
+        if (!isInsideDir(absTarget, rootDir)) continue;
+        const rel = toPosix(path.relative(rootDir, absTarget));
+        if (matchesHoldout(rel, c.holdout_patterns) || (c.split_mode === 'splits' && isProtectedEvalPath(rel))) {
+          return { action: 'block', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeExternalToolCall(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const rawName = String(input.skill || input.name || '').trim();
+    return { kind: 'skill', rawName, id: `skill:${rawName}` };
+  }
+  if (typeof toolName === 'string' && toolName.startsWith('mcp__')) {
+    const rest = toolName.slice('mcp__'.length);
+    const idx = rest.indexOf('__');
+    const server = idx >= 0 ? rest.slice(0, idx) : rest;
+    const tool = idx >= 0 ? rest.slice(idx + 2) : '';
+    return { kind: 'mcp', rawName: toolName, id: `mcp:${server}:${tool}` };
+  }
+  if (toolName === 'call_mcp_tool') {
+    const server = String(input.ServerName || input.server || '').trim();
+    const tool = String(input.ToolName || input.tool || '').trim();
+    return { kind: 'mcp', rawName: `${server}:${tool}`, id: `mcp:${server}:${tool}` };
+  }
+  return null;
+}
+
+function collectStringLeaves(val, out, state, depth) {
+  if (state.overflow) return;
+  if (depth > 6) { state.overflow = true; return; }
+  if (typeof val === 'string') {
+    if (out.length >= 256) { state.overflow = true; return; }
+    if (val) out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectStringLeaves(item, out, state, depth + 1);
+  } else if (val && typeof val === 'object') {
+    for (const v of Object.values(val)) collectStringLeaves(v, out, state, depth + 1);
+  }
+}
+
+function evaluateExternalToolGuard(cwd, activeRuns, toolName, toolInput) {
+  const norm = normalizeExternalToolCall(toolName, toolInput);
+  if (!norm) return null;
+  if (norm.kind === 'skill' && BUILTIN_AUTORESEARCH_SKILL_RE.test(norm.rawName)) {
+    return { action: 'pass' };
+  }
+  const leaves = [];
+  const state = { overflow: false };
+  collectStringLeaves(toolInput, leaves, state, 0);
+  if (state.overflow) {
+    return { action: 'block', reason: `Autoresearch external-tool-guard: '${norm.id}' arguments exceeded recursive scan limit.` };
+  }
+  const restrictingSets = [];
+  const allHoldoutPatterns = [];
+  for (const ar of activeRuns || []) {
+    if (!ar || !ar.dir) continue;
+    const m = readOpenManifest(ar.dir);
+    if (m) {
+      if (Array.isArray(m.holdout_patterns)) allHoldoutPatterns.push(...m.holdout_patterns);
+      restrictingSets.push(new Set(Array.isArray(m.allowed_external_tools) ? m.allowed_external_tools : []));
+      continue;
+    }
+    const c = readOpenContract(ar.dir);
+    if (c) {
+      if (c._corrupt) {
+        restrictingSets.push(new Set());
+      } else {
+        if (Array.isArray(c.holdout_patterns)) allHoldoutPatterns.push(...c.holdout_patterns);
+        restrictingSets.push(new Set(Array.isArray(c.allowed_external_tools) ? c.allowed_external_tools : []));
+      }
+    }
+  }
+  for (const s of leaves) {
+    if (allHoldoutPatterns.length > 0 && matchesHoldout(s, allHoldoutPatterns)) {
+      return { action: 'block', reason: `Autoresearch external-tool-guard: '${norm.id}' references protected holdout path.` };
+    }
+    if (/(?:^|\/)repairs\/.*\.patch$/i.test(toPosix(s))) {
+      return { action: 'block', reason: `Autoresearch external-tool-guard: '${norm.id}' references a repair patch.` };
+    }
+  }
+  if (restrictingSets.length > 0) {
+    const allowed = restrictingSets.every((set) => set.has(norm.id) || (norm.kind === 'skill' && set.has(norm.rawName)));
+    if (!allowed) {
+      return { action: 'block', reason: `Autoresearch external-tool-guard: '${norm.id}' is not in the intersection of allowed_external_tools across active run(s).` };
+    }
+  }
+  return { action: 'pass' };
+}
+
+function checkRsiManifestGuard(activeDir, cwd, toolName, targetPath) {
+  const manifest = readOpenManifest(activeDir);
+  if (!manifest) return null;
 
   const manifestRepoRoot = realpathSafe(manifest.repo_root || cwd);
   const originRepoRoot = manifest.origin_repo_root ? realpathSafe(manifest.origin_repo_root) : null;
@@ -1884,7 +2084,7 @@ function handleDevinGit(activeDir, cwd, words, manifest, ctx = {}) {
   return null;
 }
 
-const DEVIN_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
+const DEVIN_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs'];
 const DEVIN_CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
@@ -1892,7 +2092,7 @@ const DEVIN_CLI_BOOLEAN_FLAGS = {
     'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
-    'bootstrap-ci', 'eval-audit', 'summary', 'pretty', 'help',
+    'bootstrap-ci', 'eval-audit', 'ack-eval-audit-bypass', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -1903,6 +2103,9 @@ const DEVIN_CLI_BOOLEAN_FLAGS = {
   ]),
   'fork-select.mjs': new Set([
     'shared-resource', 'help',
+  ]),
+  'route-planner.mjs': new Set([
+    'pretty', 'help', 'dry-run',
   ]),
 };
 let devinCanonicalCliRegistry = null;
@@ -1993,7 +2196,7 @@ function resolveDevinCanonicalCliName(cwd, scriptTok) {
 function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, aliasDepth) {
   const boolFlags = DEVIN_CLI_BOOLEAN_FLAGS[cliName] || new Set();
   const subcommand = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : '';
-  const hasForce = cliArgs.includes('--force');
+  const hasForce = hasStrictTruthyFlag(cliArgs, 'force');
   const positional = [];
   let endOfOpts = false;
 
@@ -2019,19 +2222,22 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
           const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
           if (subErr) return subErr;
         } else if (
-          subcommand === 'eval-audit' &&
+          (subcommand === 'eval-audit' || subcommand === 'init') &&
           (flagName === 'verify' || flagName === 'confirm' || flagName === 'guard' || flagName === 'smoke-cmd') &&
           val
         ) {
           const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
           if (subErr) return subErr;
         } else if (
-          subcommand === 'eval-audit' &&
-          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split') &&
+          (subcommand === 'eval-audit' || subcommand === 'init') &&
+          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split' || flagName === 'outcome-contract') &&
           val
         ) {
           const er = checkDevinBashRead(activeDir, cwd, val);
           if (er) return er;
+        } else if (subcommand === 'eval-audit' && flagName === 'run-dir' && val) {
+          const ew = checkDevinBashWrite(activeDir, cwd, val);
+          if (ew) return ew;
         } else if (flagName === 'holdout-cmd' && val) {
           if (
             subcommand === 'finalize' &&
@@ -2048,6 +2254,20 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
       } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
         const er = checkDevinBashRead(activeDir, cwd, val);
         if (er) return er;
+      } else if (cliName === 'route-planner.mjs') {
+        if (flagName === 'predicate' && val) {
+          const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
+          if (subErr) return subErr;
+          if (/\bgit\s+(?:-[^\s]+\s+)*push\b|\bgh\s+pr\s+merge\b|\b(?:npm|yarn|pnpm)\s+publish\b|\btwine\s+upload\b|\bcurl\b[^;&|]*(?:(?:-X|--request)\s*(?:['"]?)(?:POST|PUT|PATCH|DELETE)\b|--data(?:-[a-z]+)?(?:\s|=)|(?:^|\s)-d(?:\s|=))|\bwget\b[^;&|]*--post-(?:data|file)\b/i.test(val)) {
+            return 'Autoresearch route-planner guard: --predicate cannot contain external write/publish commands.';
+          }
+        } else if (flagName === 'manifest' && val) {
+          const er = checkDevinBashRead(activeDir, cwd, val);
+          if (er) return er;
+        } else if (flagName === 'run-dir' && val) {
+          const ew = checkDevinBashWrite(activeDir, cwd, val);
+          if (ew) return ew;
+        }
       }
       continue;
     }
@@ -2092,8 +2312,8 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
     }
   }
 
-  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
-    return "Autoresearch RSI eval-guard: 'amend apply' and 'sync-incumbent' are blocked inside Devin exec; run out-of-band as the operator.";
+  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && (hasPrivilegedRsiSubcommand(positional) || hasPrivilegedRsiFlag(cliName, subcommand, cliArgs))) {
+    return "Autoresearch RSI eval-guard: privileged RSI subcommand/flag ('amend apply', 'contract amend*', 'pareto promote', 'sync-incumbent', '--ack-eval-audit-bypass', or 'finalize/sim publish --force') is blocked inside Devin exec; run out-of-band as the operator.";
   }
 
   return null;
@@ -2281,18 +2501,26 @@ try {
   if (!stdin || typeof stdin.tool_name !== 'string') emitPass();
 
   const toolName = stdin.tool_name;
+  const cwd = getProjectDir(stdin);
+  const activeRuns = findActiveRuns(cwd);
+
+  const extRes = evaluateExternalToolGuard(cwd, activeRuns, toolName, stdin.tool_input);
+  if (extRes) {
+    if (extRes.action === 'block') emitBlock(extRes.reason);
+    emitPass();
+  }
+
   const isShell = SHELL_TOOLS.has(toolName);
   if (!isShell && !READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName)) emitPass();
-
-  const cwd = getProjectDir(stdin);
-  const active = findActiveRun(cwd);
-  if (!active) emitPass();
 
   if (isShell) {
     const command = typeof stdin.tool_input?.command === 'string' ? stdin.tool_input.command : '';
     if (!command) emitPass();
-    const shellErr = evaluateDevinShell(active.dir, cwd, command, 0);
-    if (shellErr) emitBlock(shellErr);
+    const dirsToCheck = activeRuns.length > 0 ? activeRuns.map((r) => r.dir) : [null];
+    for (const dir of dirsToCheck) {
+      const shellErr = evaluateDevinShell(dir, cwd, command, 0);
+      if (shellErr) emitBlock(shellErr);
+    }
     emitPass();
   }
 
@@ -2300,13 +2528,19 @@ try {
   if (targetPaths.length === 0) emitPass();
 
   for (const targetPath of targetPaths) {
-    const rsiCheck = checkRsiManifestGuard(active.dir, cwd, toolName, targetPath);
-    if (rsiCheck && rsiCheck.action === 'block') {
-      emitBlock(rsiCheck.reason);
+    const cpCheck = checkControlPlaneGuard(cwd, toolName, targetPath, activeRuns);
+    if (cpCheck && cpCheck.action === 'block') emitBlock(cpCheck.reason);
+    if (activeRuns.length === 0) continue;
+
+    let anyManifest = false;
+    for (const ar of activeRuns) {
+      const rsiCheck = checkRsiManifestGuard(ar.dir, cwd, toolName, targetPath);
+      if (rsiCheck) {
+        anyManifest = true;
+        if (rsiCheck.action === 'block') emitBlock(rsiCheck.reason);
+      }
     }
-    if (rsiCheck && rsiCheck.action === 'pass') {
-      continue;
-    }
+    if (anyManifest) continue;
 
     if (WRITE_TOOLS.has(toolName) && isProtectedEvalPath(targetPath)) {
       emitBlock('Autoresearch eval-guard: editing a protected holdout/evaluation file during an active experiment run is forbidden. Set AR_DISABLE_EVAL_GUARD=1 to override.');

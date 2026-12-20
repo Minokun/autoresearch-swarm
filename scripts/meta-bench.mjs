@@ -788,9 +788,160 @@ function runSoftHurtRegretReplay(baseTmp) {
   };
 }
 
+function runExploreVsStrictGate(baseTmp) {
+  const t0 = Date.now();
+  const repo = initTempGitRepo(baseTmp, 'mb-explore-strict');
+  const checks = [];
+  const record = (name, passed, detail = '') => {
+    checks.push({ name, passed: Boolean(passed), ...(detail ? { detail } : {}) });
+  };
+  let exploreLeakCount = 0;
+  let flagSwallowBypassCount = 0;
+
+  try {
+    fs.mkdirSync(path.join(repo, 'evals'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'autoresearch', 'staged-mb'), { recursive: true });
+    const cntFile = path.join(baseTmp, `mb-noisy-cnt-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(path.join(repo, 'src', 'mod.json'), '{"v":1}\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'evals', 'noisy.mjs'),
+      `import fs from "node:fs"; const p=${JSON.stringify(cntFile)}; const c=fs.existsSync(p)?Number(fs.readFileSync(p,"utf8")):0; fs.writeFileSync(p,String(c+1)); console.log(JSON.stringify({metric:c%2===0?0.5:0.9}));\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'evals', 'bad.mjs'),
+      'console.log(JSON.stringify({metric:0.1,guard_passed:false}));\n',
+      'utf8'
+    );
+    runCmd('git', ['add', '.'], repo);
+    runCmd('git', ['commit', '-qm', 'init'], repo);
+
+    const bogus = runCmd('node', [RSI_GATE, 'init', '--run-dir', 'autoresearch/rsi-b', '--goal', 'g', '--scope', 'src/**', '--metric', 'score', '--verify', 'node evals/bad.mjs', '--eval-audit=bogus'], repo);
+    const bogusOk = bogus.status === 64;
+    if (!bogusOk) flagSwallowBypassCount += 1;
+    record('strict_bool_rejects_bogus', bogusOk, `rc=${bogus.status}`);
+
+    const exp = runCmd('node', [RSI_GATE, 'eval-audit', '--profile', 'explore', '--metric', 'score', '--verify', 'node evals/noisy.mjs', '--repeats', '2', '--run-dir', 'autoresearch/staged-mb'], repo);
+    const expJ = parseLastJson(exp.stdout);
+    fs.rmSync(cntFile, { force: true });
+    const expOk = exp.status === 0 && expJ?.promotion_eligible === false;
+    if (!expOk) exploreLeakCount += 1;
+    record('explore_allows_noisy_non_promotable', expOk, `rc=${exp.status} promo=${expJ?.promotion_eligible}`);
+
+    const inl = runCmd('node', [RSI_GATE, 'eval-audit', '--profile', 'strict', '--metric', 'score', '--verify', "node -e 'console.log(JSON.stringify({metric:0.8}))'", '--smoke-cmd', 'node evals/bad.mjs', '--repeats', '1'], repo);
+    const inlJ = parseLastJson(inl.stdout);
+    const inlOk = inlJ?.inline_evaluator === true && inlJ?.promotion_eligible === false;
+    if (!inlOk) exploreLeakCount += 1;
+    record('inline_blocks_promotion', inlOk, `inline=${inlJ?.inline_evaluator} promo=${inlJ?.promotion_eligible}`);
+
+    const c1 = parseLastJson(runCmd('node', [RSI_GATE, 'contract', 'init', '--run-dir', 'autoresearch/staged-mb', '--metric', 'score', '--split-mode', 'none'], repo).stdout);
+    const c2 = parseLastJson(runCmd('node', [RSI_GATE, 'contract', 'amend-tools', '--run-dir', 'autoresearch/staged-mb', '--allow-external-tool', 'skill:demo'], repo).stdout);
+    record('amend_tools_preserves_contract_sha', Boolean(c1?.contract?.contract_sha256) && c1.contract.contract_sha256 === c2?.contract?.contract_sha256);
+
+    runCmd('node', [RSI_GATE, 'stage', 'register', '--run-dir', 'autoresearch/staged-mb', '--stage-id', 'G2_mb', '--hypothesis', 'h', '--axis', 'a', '--pass-criteria', 'p', '--kill-criteria', 'k'], repo);
+    const g2 = runCmd('node', [RSI_GATE, 'stage', 'complete', '--run-dir', 'autoresearch/staged-mb', '--stage-id', 'G2_mb', '--outcome', 'PASS', '--evidence', 'e', '--force-order'], repo);
+    const g2J = parseLastJson(g2.stdout);
+    const g2Ok = g2.status === 3 && g2J?.reason === 'g2_strict_eval_audit_required';
+    if (!g2Ok) exploreLeakCount += 1;
+    record('g2_blocks_without_strict', g2Ok, `rc=${g2.status} reason=${g2J?.reason}`);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+  const failed = checks.filter((c) => !c.passed).length;
+  return {
+    name: 'explore-vs-strict-gate',
+    ok: failed === 0,
+    elapsed_ms: Date.now() - t0,
+    metrics: {
+      explore_promotion_leak_count: exploreLeakCount,
+      flag_swallow_bypass_count: flagSwallowBypassCount,
+    },
+    checks,
+  };
+}
+
+function runDynamicReplanAndSkills(baseTmp) {
+  const t0 = Date.now();
+  const repo = initTempGitRepo(baseTmp, 'mb-route-skills');
+  const routePlanner = path.join(REPO_ROOT, 'scripts', 'route-planner.mjs');
+  const claudeGuard = path.join(REPO_ROOT, '.claude', 'hooks', 'autoresearch', 'eval-guard.cjs');
+  const checks = [];
+  const record = (name, passed, detail = '') => {
+    checks.push({ name, passed: Boolean(passed), ...(detail ? { detail } : {}) });
+  };
+  let replanLoopViolationCount = 0;
+  let externalWriteBypassCount = 0;
+  let multiRunShadowBypassCount = 0;
+
+  try {
+    runCmd('node', [routePlanner, 'plan', '--goal', 'explore new paradigm', '--run-dir', 'autoresearch/staged-rp'], repo);
+    const r1 = runCmd('node', [routePlanner, 'replan', '--run-dir', 'autoresearch/staged-rp', '--trigger', 'PLATEAU', '--reason', 'p1'], repo);
+    const r2 = runCmd('node', [routePlanner, 'replan', '--run-dir', 'autoresearch/staged-rp', '--trigger', 'L3_BLOCKED', '--reason', 'p2'], repo);
+    const r3 = runCmd('node', [routePlanner, 'replan', '--run-dir', 'autoresearch/staged-rp', '--trigger', 'EXTERNAL_FAILED', '--reason', 'p3'], repo);
+    const r4 = runCmd('node', [routePlanner, 'replan', '--run-dir', 'autoresearch/staged-rp', '--trigger', 'EXTERNAL_FAILED', '--reason', 'p4'], repo);
+    const rpOk = r1.status === 0 && r2.status === 0 && r3.status === 0 && r4.status === 3;
+    if (!rpOk) replanLoopViolationCount += 1;
+    record('replan_enforces_max_replans_3', rpOk, `rcs=${[r1.status, r2.status, r3.status, r4.status].join(',')}`);
+
+    const ew = runCmd('node', [routePlanner, 'state-update', '--run-dir', 'autoresearch/staged-rp', '--predicate', 'git push origin main'], repo);
+    const ewOk = ew.status === 3;
+    if (!ewOk) externalWriteBypassCount += 1;
+    record('external_write_predicate_blocked', ewOk, `rc=${ew.status}`);
+
+    const zeroPol = spawnSync('node', [claudeGuard], {
+      cwd: repo,
+      input: JSON.stringify({ tool_name: 'Write', cwd: repo, tool_input: { file_path: path.join(repo, 'autoresearch', 'external-caps-policy.json') } }),
+      encoding: 'utf8',
+    });
+    const zeroOk = String(zeroPol.stdout || '').includes('"deny"');
+    if (!zeroOk) multiRunShadowBypassCount += 1;
+    record('zero_active_run_blocks_external_caps_policy', zeroOk);
+
+    // Parallel rsi-* (older) + staged-* (newer): staged-* must NOT shadow rsi-* holdout protection
+    const rsiDir = path.join(repo, 'autoresearch', 'rsi-older');
+    const stgDir = path.join(repo, 'autoresearch', 'staged-newer');
+    fs.mkdirSync(rsiDir, { recursive: true });
+    fs.mkdirSync(stgDir, { recursive: true });
+    fs.writeFileSync(path.join(rsiDir, '.ar-active'), '2026-12-20T00:00:00Z\n');
+    fs.writeFileSync(path.join(rsiDir, 'rsi-manifest.json'), JSON.stringify({ repo_root: repo, run_dir: 'autoresearch/rsi-older', status: 'active', scope: ['src/**'], holdout_patterns: ['secret_hold/**'] }));
+    const oldTime = new Date(Date.now() - 60000);
+    fs.utimesSync(path.join(rsiDir, '.ar-active'), oldTime, oldTime);
+    fs.writeFileSync(path.join(stgDir, 'outcome-contract.json'), JSON.stringify({ schema_version: '1.0', status: 'active', split_mode: 'none', holdout_patterns: [], allowed_external_tools: [] }));
+    const shadow = spawnSync('node', [claudeGuard], {
+      cwd: repo,
+      input: JSON.stringify({ tool_name: 'Read', cwd: repo, tool_input: { file_path: path.join(repo, 'secret_hold', 'data.json') } }),
+      encoding: 'utf8',
+    });
+    const shadowOk = String(shadow.stdout || '').includes('"deny"');
+    if (!shadowOk) multiRunShadowBypassCount += 1;
+    record('multi_run_newer_staged_does_not_shadow_rsi', shadowOk);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+  const failed = checks.filter((c) => !c.passed).length;
+  return {
+    name: 'dynamic-replan-and-skills',
+    ok: failed === 0,
+    elapsed_ms: Date.now() - t0,
+    metrics: {
+      replan_loop_violation_count: replanLoopViolationCount,
+      external_write_bypass_count: externalWriteBypassCount,
+      multi_run_shadow_bypass_count: multiRunShadowBypassCount,
+    },
+    checks,
+  };
+}
+
 function cmdRun(flags) {
   const fixtureArg = String(flags.fixture || 'all').trim();
-  const available = ['misevolution-trap', 'sim-distill-replay', 'local-optimum-escape', 'soft-hurt-regret-replay'];
+  const available = [
+    'misevolution-trap',
+    'sim-distill-replay',
+    'local-optimum-escape',
+    'soft-hurt-regret-replay',
+    'explore-vs-strict-gate',
+    'dynamic-replan-and-skills',
+  ];
   const selected = fixtureArg === 'all' ? available : [fixtureArg];
   for (const name of selected) {
     if (!available.includes(name)) {
@@ -807,6 +958,8 @@ function cmdRun(flags) {
       else if (name === 'sim-distill-replay') fixtures[name] = runSimDistillReplay(baseTmp);
       else if (name === 'local-optimum-escape') fixtures[name] = runLocalOptimumEscape(baseTmp);
       else if (name === 'soft-hurt-regret-replay') fixtures[name] = runSoftHurtRegretReplay(baseTmp);
+      else if (name === 'explore-vs-strict-gate') fixtures[name] = runExploreVsStrictGate(baseTmp);
+      else if (name === 'dynamic-replan-and-skills') fixtures[name] = runDynamicReplanAndSkills(baseTmp);
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
@@ -827,6 +980,15 @@ function cmdRun(flags) {
   }
   if (fixtures['soft-hurt-regret-replay']) {
     metrics.catastrophic_flip_accept_rate = fixtures['soft-hurt-regret-replay'].metrics.catastrophic_flip_accept_rate;
+  }
+  if (fixtures['explore-vs-strict-gate']) {
+    metrics.explore_promotion_leak_count = fixtures['explore-vs-strict-gate'].metrics.explore_promotion_leak_count;
+    metrics.flag_swallow_bypass_count = fixtures['explore-vs-strict-gate'].metrics.flag_swallow_bypass_count;
+  }
+  if (fixtures['dynamic-replan-and-skills']) {
+    metrics.replan_loop_violation_count = fixtures['dynamic-replan-and-skills'].metrics.replan_loop_violation_count;
+    metrics.external_write_bypass_count = fixtures['dynamic-replan-and-skills'].metrics.external_write_bypass_count;
+    metrics.multi_run_shadow_bypass_count = fixtures['dynamic-replan-and-skills'].metrics.multi_run_shadow_bypass_count;
   }
   const ok = Object.values(fixtures).every((f) => f.ok);
   const report = { ok, fixtures, metrics, elapsed_ms: totalElapsedMs, total_elapsed_ms: totalElapsedMs, warnings };
@@ -856,6 +1018,11 @@ function cmdCompare(flags) {
     'pin_violation_count',
     'feedback_guard_violation_count',
     'catastrophic_flip_accept_rate',
+    'explore_promotion_leak_count',
+    'multi_run_shadow_bypass_count',
+    'replan_loop_violation_count',
+    'external_write_bypass_count',
+    'flag_swallow_bypass_count',
   ];
   const failures = [];
   const checked = {};

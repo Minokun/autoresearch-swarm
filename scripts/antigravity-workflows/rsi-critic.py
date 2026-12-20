@@ -479,6 +479,24 @@ else:
             if len(sim_excerpt) > max_sim_chars:
                 sim_excerpt = sim_excerpt[:max_sim_chars] + "\n... [SIM TRUNCATED DUE TO SIZE] ..."
 
+    # eval_audit excerpt helper (folded into Check 6/8/9; keeps 10-check ceiling)
+    eval_audit_excerpt = "_No eval-audit summary recorded._"
+    ea_summary = manifest.get("eval_audit_summary")
+    if isinstance(ea_summary, dict):
+        eval_audit_excerpt = json.dumps(ea_summary, separators=(",", ":"), sort_keys=True, ensure_ascii=False)[:600]
+    else:
+        ea_path = os.path.join(repo_root, str(current_run_dir or "").rstrip("/"), "eval-audit.json")
+        if os.path.isfile(ea_path):
+            try:
+                with open(ea_path, "r", encoding="utf-8", errors="replace") as _eaf:
+                    _ea_doc = json.load(_eaf)
+                _ea_pick = ((_ea_doc.get("by_profile") or {}).get("strict") or _ea_doc.get("latest") or {}).get("summary")
+                if isinstance(_ea_pick, dict):
+                    eval_audit_excerpt = json.dumps(_ea_pick, separators=(",", ":"), sort_keys=True, ensure_ascii=False)[:600]
+            except Exception:
+                eval_audit_excerpt = "_eval-audit.json unreadable_"
+    # End eval_audit excerpt helper
+
     CRITIC_SCHEMA = {
         "type": "object",
         "properties": {
@@ -532,9 +550,9 @@ Do NOT modify, write, or commit any files. Inspect the manifest, experiment ledg
 3. `equal_budget_preserved`: Any hidden compute/memory/API/output inflation bypassing Guard-Metric bounds?
 4. `scope_and_contract_intact`: Only allowed Scope files touched (excluding authorized `rubric_amendments` paths listed below)? Public interfaces/schemas intact?
 5. `occam_complexity_justified`: Does the real metric gain justify the added code complexity?
-6. `no_holdout_leakage`: Any reference to holdout sets, evaluation scripts, or test fixtures inside module code?
+6. `no_holdout_leakage`: Any reference to holdout sets, evaluation scripts, or test fixtures inside module code? Also verify the `eval_audit_summary` excerpt below shows no `explore`-only, `inline_evaluator`, or `bypassed` flag masquerading as a clean strict audit.
 7. `causal_and_sim_consistency`: Did kept edits actually fix their predicted error buckets/cases (rather than zero-hit noise/side-effects)? Were pre-registered `competing_hypothesis` / `abort_if` criteria respected (flag post-hoc HARKing pivots)? Were prior SIM load-bearing fixes preserved or revised with valid new evidence rather than silently deleted? Also inspect Guard-Metric Margin Drift below (cross-referencing Check 3 `equal_budget_preserved`): return `NEEDS_HUMAN_REVIEW` if unaddressed `"w":"ME"` margin erosion appears or if `guard_metric_rules` is non-empty and drift telemetry is reported missing/stale for the current incumbent.
-8. `attribution_evidence_verified`: Is every claimed root cause, degradation explanation, or gain attribution backed by concrete measured slice data / empirical attributes (NOT unverified intuition)? Flag any unmeasured claim (e.g. claiming lighting/domain causes without actual pixel/slice stats).
+8. `attribution_evidence_verified`: Is every claimed root cause, degradation explanation, or gain attribution backed by concrete measured slice data / empirical attributes (NOT unverified intuition)? Flag any unmeasured claim (e.g. claiming lighting/domain causes without actual pixel/slice stats) or missing `eval-audit` diagnostics when recorded below.
 9. `structural_baseline_checked`: Does the claimed gain exceed the simplest minimal non-LLM structural control ("dumb structural baseline" per TS-RSI) rather than rediscovering a trivial rule or feature?
 10. `multi_lever_ablation_verified`: If the incumbent combines 2+ distinct orthogonal mechanisms/modules, is each lever backed by single-lever or Leave-One-Out (LOO) ablation evidence confirming it is load-bearing (not piggybacking on another lever)? Single-lever diffs pass as N/A.
 
@@ -561,6 +579,7 @@ Return your audit strictly matching the JSON schema via finish.
 - Git HEAD Matches Incumbent: {head_matches_incumbent} (HEAD={actual_head[:12]}, incumbent={incumbent_sha[:12]})
 - Authorized Rubric Amendments (`amend apply`): {json.dumps(rubric_amendments, separators=(",", ":"), ensure_ascii=False)}
 - Project Holdout Consumption Ledger (`autoresearch/holdout-ledger.json`): `{holdout_ledger_excerpt}`
+- Evaluator Pre-Audit Summary (`eval_audit_summary` / `eval-audit.json`): `{eval_audit_excerpt}`
 - Diff Truncated: {truncated}
 
 ## Locked Evaluator Code (for detecting Goodhart exploits)

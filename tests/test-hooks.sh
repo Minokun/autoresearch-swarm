@@ -1728,7 +1728,13 @@ for cmd_case in \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"cat holdout/sealed.json\"|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --holdout-split holdout/sealed.json|deny" \
   "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" eval-audit --metric score --verify \"echo 1\" --out holdout/report.json|deny" \
-  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --run-dir autoresearch/rsi-ea --goal g --scope \"src/**\" --metric m --verify \"echo 1\" --eval-audit|allow"; do
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --run-dir autoresearch/rsi-ea --goal g --scope \"src/**\" --metric m --verify \"echo 1\" --eval-audit|allow" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" init --run-dir autoresearch/rsi-ea --goal g --scope \"src/**\" --metric m --verify \"cat holdout/sealed.json\" --eval-audit|deny" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" contract amend --run-dir autoresearch/rsi-bash --reason r|ask" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-bash/rsi-manifest.json --ack-eval-audit-bypass|ask" \
+  "node \"$REPO_ROOT/scripts/rsi-gate.mjs\" finalize --manifest autoresearch/rsi-bash/rsi-manifest.json --force=false --skip-holdout|allow" \
+  "node \"$REPO_ROOT/scripts/route-planner.mjs\" state-update --run-dir autoresearch/rsi-bash --predicate \"git push origin main\"|deny" \
+  "node \"$REPO_ROOT/scripts/route-planner.mjs\" state-update --run-dir autoresearch/rsi-bash --predicate \"npm test\"|allow"; do
   IFS='|' read -r cmdstr cexpect <<< "$cmd_case"
   TOTAL=$((TOTAL + 1))
   C_OUT=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Bash",cwd:process.argv[1],tool_input:{command:process.argv[2]}}))' "$BASH_WS" "$cmdstr" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
@@ -1810,6 +1816,34 @@ for w3_case in \
 done
 
 rm -rf "$BASH_WS"
+
+# Phase 2B: zero-active-run protection, multi-run anti-shadowing, open contract TTL exemption, external tool intersection
+P2_WS=$(mktemp -d)
+P2_ZERO=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Write",cwd:process.argv[1],tool_input:{file_path:process.argv[1]+"/autoresearch/external-caps-policy.json"}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+P2_NONSTD=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Write",cwd:process.argv[1],tool_input:{file_path:process.argv[1]+"/autoresearch/audit-261215-1105/rsi-manifest.json"}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+mkdir -p "$P2_WS/autoresearch/rsi-old" "$P2_WS/autoresearch/staged-new"
+printf '2026-12-20T00:00:00Z\n' > "$P2_WS/autoresearch/rsi-old/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-old","status":"active","scope":["src/**"],"holdout_patterns":["secret_h/**"],"allowed_external_tools":["skill:shared-tool","mcp:srv:a"]}\n' "$P2_WS" > "$P2_WS/autoresearch/rsi-old/rsi-manifest.json"
+printf '{"schema_version":"1.0","status":"active","split_mode":"none","holdout_patterns":[],"allowed_external_tools":["skill:shared-tool"]}\n' > "$P2_WS/autoresearch/staged-new/outcome-contract.json"
+node -e 'const fs=require("node:fs"); const old=new Date(Date.now()-3*3600*1000); fs.utimesSync(process.argv[1], old, old);' "$P2_WS/autoresearch/staged-new/outcome-contract.json"
+P2_SHADOW=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Read",cwd:process.argv[1],tool_input:{file_path:process.argv[1]+"/secret_h/x.json"}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+P2_SK_BUILTIN=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Skill",cwd:process.argv[1],tool_input:{skill:"autoresearch:discover"}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+P2_SK_OK=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"Skill",cwd:process.argv[1],tool_input:{skill:"shared-tool"}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+P2_MCP_ASK=$(node -e 'process.stdout.write(JSON.stringify({tool_name:"mcp__srv__a",cwd:process.argv[1],tool_input:{}}))' "$P2_WS" | node "$HOOKS_DIR/eval-guard.cjs" 2>&1 || true)
+TOTAL=$((TOTAL + 1))
+if printf '%s' "$P2_ZERO" | grep -q '"deny"' \
+  && printf '%s' "$P2_NONSTD" | grep -q '"deny"' \
+  && printf '%s' "$P2_SHADOW" | grep -q '"deny"' \
+  && ! printf '%s' "$P2_SK_BUILTIN" | grep -q '"deny"\|"ask"' \
+  && ! printf '%s' "$P2_SK_OK" | grep -q '"deny"\|"ask"' \
+  && printf '%s' "$P2_MCP_ASK" | grep -q '"ask"'; then
+  printf '  PASS: %s\n' "Phase 2B: zero-active policy/non-std dir deny, multi-run anti-shadowing, builtin Skill allow, and tool intersection ask"
+  PASS=$((PASS + 1))
+else
+  printf '  FAIL: %s\n' "Phase 2B guard failed (zero=$P2_ZERO | nonstd=$P2_NONSTD | shadow=$P2_SHADOW | bi=$P2_SK_BUILTIN | sk=$P2_SK_OK | mcp=$P2_MCP_ASK)"
+  FAIL=$((FAIL + 1))
+fi
+rm -rf "$P2_WS"
 
 # ============================================================================
 # Summary

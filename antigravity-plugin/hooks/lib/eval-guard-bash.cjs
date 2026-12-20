@@ -856,7 +856,7 @@ function checkPureReadOnlyNodeFsCode(code, ctx) {
   return { ok: true, denyResult: null };
 }
 
-const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
+const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs'];
 
 const CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
@@ -865,7 +865,7 @@ const CLI_BOOLEAN_FLAGS = {
     'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
-    'bootstrap-ci', 'eval-audit', 'summary', 'pretty', 'help',
+    'bootstrap-ci', 'eval-audit', 'ack-eval-audit-bypass', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -876,6 +876,9 @@ const CLI_BOOLEAN_FLAGS = {
   ]),
   'fork-select.mjs': new Set([
     'shared-resource', 'help',
+  ]),
+  'route-planner.mjs': new Set([
+    'pretty', 'help', 'dry-run',
   ]),
 };
 
@@ -1045,6 +1048,23 @@ function worstDecision(results) {
   return askRes || { decision: 'allow' };
 }
 
+function hasStrictTruthyFlag(args, name) {
+  const exact = `--${name}`;
+  const prefix = `--${name}=`;
+  let val = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === exact) {
+      val = true;
+    } else if (a.startsWith(prefix)) {
+      const raw = a.slice(prefix.length).trim().toLowerCase();
+      val = raw === 'true' || raw === '1';
+    }
+  }
+  return val;
+}
+
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
   if (pos.includes('sync-incumbent')) return true;
@@ -1052,6 +1072,19 @@ function hasPrivilegedRsiSubcommand(pos) {
   if (amendIdx !== -1 && pos.indexOf('apply', amendIdx + 1) !== -1) return true;
   const paretoIdx = pos.indexOf('pareto');
   if (paretoIdx !== -1 && pos[paretoIdx + 1] === 'promote') return true;
+  const contractIdx = pos.indexOf('contract');
+  if (contractIdx !== -1 && (pos[contractIdx + 1] === 'amend' || pos[contractIdx + 1] === 'amend-tools')) return true;
+  return false;
+}
+
+function hasPrivilegedRsiFlag(cliName, subcommand, cliArgs) {
+  if (!Array.isArray(cliArgs) || cliArgs.length === 0) return false;
+  if (cliName === 'rsi-gate.mjs') {
+    if (hasStrictTruthyFlag(cliArgs, 'ack-eval-audit-bypass')) return true;
+    if ((subcommand === 'finalize' || (subcommand === 'sim' && cliArgs[1] === 'publish')) && hasStrictTruthyFlag(cliArgs, 'force')) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1429,7 +1462,7 @@ function createBashEvaluator(deps) {
     const results = [];
     const boolFlags = CLI_BOOLEAN_FLAGS[cliName] || new Set();
     const subcommand = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : '';
-    const hasForce = cliArgs.includes('--force');
+    const hasForce = hasStrictTruthyFlag(cliArgs, 'force');
     const positional = [];
     let endOfOpts = false;
 
@@ -1454,17 +1487,19 @@ function createBashEvaluator(deps) {
           } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
             results.push(evaluateBashCommand(activeDir, cwd, val));
           } else if (
-            subcommand === 'eval-audit' &&
+            (subcommand === 'eval-audit' || subcommand === 'init') &&
             (flagName === 'verify' || flagName === 'confirm' || flagName === 'guard' || flagName === 'smoke-cmd') &&
             val
           ) {
             results.push(evaluateBashCommand(activeDir, cwd, val));
           } else if (
-            subcommand === 'eval-audit' &&
-            (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split') &&
+            (subcommand === 'eval-audit' || subcommand === 'init') &&
+            (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split' || flagName === 'outcome-contract') &&
             val
           ) {
             results.push(checkBashRead(activeDir, cwd, val));
+          } else if (subcommand === 'eval-audit' && flagName === 'run-dir' && val) {
+            results.push(checkBashWrite(activeDir, cwd, val));
           } else if (flagName === 'holdout-cmd' && val) {
             if (
               subcommand === 'finalize' &&
@@ -1483,6 +1518,21 @@ function createBashEvaluator(deps) {
           }
         } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
           results.push(checkBashRead(activeDir, cwd, val));
+        } else if (cliName === 'route-planner.mjs') {
+          if (flagName === 'predicate' && val) {
+            results.push(evaluateBashCommand(activeDir, cwd, val));
+            if (/\bgit\s+(?:-[^\s]+\s+)*push\b|\bgh\s+pr\s+merge\b|\b(?:npm|yarn|pnpm)\s+publish\b|\btwine\s+upload\b|\bcurl\b[^;&|]*(?:(?:-X|--request)\s*(?:['"]?)(?:POST|PUT|PATCH|DELETE)\b|--data(?:-[a-z]+)?(?:\s|=)|(?:^|\s)-d(?:\s|=))|\bwget\b[^;&|]*--post-(?:data|file)\b/i.test(val)) {
+              results.push({
+                decision: 'deny',
+                category: 'external-write-guard',
+                reason: 'Autoresearch route-planner guard: --predicate cannot contain external write/publish commands.',
+              });
+            }
+          } else if (flagName === 'manifest' && val) {
+            results.push(checkBashRead(activeDir, cwd, val));
+          } else if (flagName === 'run-dir' && val) {
+            results.push(checkBashWrite(activeDir, cwd, val));
+          }
         }
         continue;
       }
@@ -1529,11 +1579,11 @@ function createBashEvaluator(deps) {
       }
     }
 
-    if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
+    if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && (hasPrivilegedRsiSubcommand(positional) || hasPrivilegedRsiFlag(cliName, subcommand, cliArgs))) {
       results.push({
         decision: 'ask',
         category: 'privileged-rsi-subcommand',
-        reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
+        reason: "Autoresearch RSI eval-guard: privileged RSI subcommand/flag ('amend apply', 'contract amend*', 'pareto promote', 'sync-incumbent', '--ack-eval-audit-bypass', or 'finalize/sim publish --force') requires operator confirmation.",
       });
     }
 

@@ -4408,5 +4408,233 @@ if (initPassRc !== "0" || !initPass.ok || initPass.eval_audit_summary?.verdict !
   || fail "34a failed (pass=$EA_PASS_RC:$EA_PASS | scope=$EA_SCOPE_RC | dirty=$EA_DIRTY_RC | noisy=$EA_NOISY_RC | ins=$EA_INSENS_RC | leak=$EA_LEAK_RC:$EA_LEAK | gm=$EA_GM_RC | bare=$EA_BARE_RC:$EA_BARE | ifail=$EA_INIT_FAIL_RC:$EA_INIT_FAIL_DIR_EXISTS | ipass=$EA_INIT_PASS_RC:$EA_MANIFEST_HAS_SUMMARY)"
 rm -rf "$R_EA"
 
+# ---------------------------------------------------------------------------
+# 35. Phase 0 + Phase 1: strict bools, explore/strict profiles, inline/coupling,
+#     outcome-contract.json, run-dir lock, check6_receipt, G2 gate,
+#     amend apply re-audit, and 4-path eval-audit-* anti-laundering
+# ---------------------------------------------------------------------------
+R_P1=$(mktemp -d)
+(
+  cd "$R_P1"
+  git init -q && git config user.email t@t && git config user.name t
+  mkdir -p src legacy evals data autoresearch/staged-p1
+  printf '{"val":1}\n' > src/mod.json
+  printf 'export const OLD = 1;\n' > legacy/old_mod.mjs
+  cat <<'EOF' > evals/clean.mjs
+console.log(JSON.stringify({
+  metric: 0.75,
+  guard_passed: true,
+  guard_metrics: { latency_ms: 12 },
+  diagnostics: { item_scores: [{ id: "c1", passed: true, score: 1 }] }
+}));
+EOF
+  cat <<'EOF' > evals/coupled.mjs
+import { OLD } from "../legacy/old_mod.mjs";
+console.log(JSON.stringify({ metric: 0.75 + (OLD * 0) }));
+EOF
+  cat <<'EOF' > evals/bad_smoke.mjs
+console.log(JSON.stringify({ metric: 0.20, guard_passed: false }));
+EOF
+  cat <<'EOF' > evals/noisy.mjs
+import fs from "node:fs";
+const p = "/tmp/rsi_p1_noisy_cnt";
+const c = fs.existsSync(p) ? Number(fs.readFileSync(p, "utf8")) : 0;
+fs.writeFileSync(p, String(c + 1));
+console.log(JSON.stringify({ metric: c % 2 === 0 ? 0.50 : 0.90 }));
+EOF
+  node -e '
+    const fs = require("node:fs");
+    const dev = Array.from({length:10}, (_,i)=>JSON.stringify({id:`d${i}`, v:i}));
+    const hold = Array.from({length:10}, (_,i)=>JSON.stringify({id:`h${i}`, v:i+100}));
+    fs.writeFileSync("data/dev.jsonl", dev.join("\n")+"\n");
+    fs.writeFileSync("data/hold.jsonl", hold.join("\n")+"\n");
+  '
+  git add . && git commit -qm "init p1"
+)
+rm -f /tmp/rsi_p1_noisy_cnt
+
+# Strict bool checks
+BOOL_BOGUS_RC=0
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-bogus --goal g --scope "src/**" --metric score --verify "node evals/clean.mjs" --eval-audit=bogus >/dev/null 2>&1) || BOOL_BOGUS_RC=$?
+INIT_HS_RC=0
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-hs --goal g --scope "src/**" --metric score --verify "node evals/clean.mjs" --holdout-split data/hold.jsonl >/dev/null 2>&1) || INIT_HS_RC=$?
+INIT_EA_FALSE_RC=0
+INIT_EA_FALSE=$(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-eafalse --goal g --scope "src/**" --metric score --verify "node evals/noisy.mjs" --eval-audit=false) || INIT_EA_FALSE_RC=$?
+rm -f /tmp/rsi_p1_noisy_cnt
+
+# Explore vs Strict on noisy & inline & coupling
+P1_EXP_RC=0
+P1_EXP=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile explore --metric score --verify "node evals/noisy.mjs" --repeats 2 --run-dir autoresearch/staged-p1) || P1_EXP_RC=$?
+rm -f /tmp/rsi_p1_noisy_cnt
+P1_STR_RC=0
+P1_STR=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile strict --metric score --verify "node evals/noisy.mjs" --repeats 2) || P1_STR_RC=$?
+rm -f /tmp/rsi_p1_noisy_cnt
+P1_INL=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile strict --metric score --verify "node -e 'console.log(JSON.stringify({metric:0.5}))'" --smoke-cmd "node evals/bad_smoke.mjs" --repeats 1)
+P1_CPL_RC=0
+P1_CPL=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile strict --metric score --verify "node evals/coupled.mjs" --legacy-scope "legacy/**" --repeats 1) || P1_CPL_RC=$?
+P1_CPL_EXP_RC=0
+P1_CPL_EXP=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile explore --metric score --verify "node evals/coupled.mjs" --legacy-scope "legacy/**" --repeats 1) || P1_CPL_EXP_RC=$?
+
+# Outcome contract + allowed_external_tools decoupling + G2 gate
+C_INIT=$(cd "$R_P1" && node "$RSI_GATE" contract init --run-dir autoresearch/staged-p1 --metric score --direction higher_is_better --guard-metric "latency_ms<=100" --dev-split data/dev.jsonl --holdout-split data/hold.jsonl --holdout "data/hold.jsonl")
+C_SHA1=$(node -e 'console.log(JSON.parse(process.argv[1]).contract.contract_sha256)' "$C_INIT")
+C_TOOLS=$(cd "$R_P1" && node "$RSI_GATE" contract amend-tools --run-dir autoresearch/staged-p1 --allow-external-tool "skill:demo-tool" --reason "add read-only diag")
+C_SHA2=$(node -e 'console.log(JSON.parse(process.argv[1]).contract.contract_sha256)' "$C_TOOLS")
+
+# G2 PASS blocked while only explore audit exists (even with --force-order)
+(cd "$R_P1" && node "$RSI_GATE" stage register --run-dir autoresearch/staged-p1 --stage-id G2_final --hypothesis h --axis a --pass-criteria p --kill-criteria k >/dev/null)
+G2_BLK_RC=0
+G2_BLK=$(cd "$R_P1" && node "$RSI_GATE" stage complete --run-dir autoresearch/staged-p1 --stage-id G2_final --outcome PASS --evidence e --force-order) || G2_BLK_RC=$?
+
+# Tampered split rejected by check6
+printf '{"id":"tamper","v":999}\n' >> "$R_P1/data/dev.jsonl"
+SPLIT_MIS_RC=0
+SPLIT_MIS=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --metric score --verify "node evals/clean.mjs" --outcome-contract autoresearch/staged-p1/outcome-contract.json --dev-split data/dev.jsonl --holdout-split data/hold.jsonl --repeats 1) || SPLIT_MIS_RC=$?
+(cd "$R_P1" && git checkout -- data/dev.jsonl)
+
+# Valid strict audit -> G2 PASS allowed
+P1_STR_OK=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --profile strict --metric score --verify "node evals/clean.mjs" --guard-metric "latency_ms<=100" --smoke-cmd "node evals/bad_smoke.mjs" --outcome-contract autoresearch/staged-p1/outcome-contract.json --dev-split data/dev.jsonl --holdout-split data/hold.jsonl --run-dir autoresearch/staged-p1 --repeats 2)
+G2_OK_RC=0
+(cd "$R_P1" && node "$RSI_GATE" stage complete --run-dir autoresearch/staged-p1 --stage-id G2_final --outcome PASS --evidence e --force-order >/dev/null) || G2_OK_RC=$?
+
+# Run-dir lock once rsi-manifest.json exists + 4-path anti-laundering (ignores --force) + amend apply re-audit
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-p1 --goal g --scope "src/**" --metric score --verify "node evals/clean.mjs" --guard-metric "latency_ms<=100" --smoke-cmd "node evals/bad_smoke.mjs" --eval-audit --eval-audit-repeats 2 >/dev/null)
+LOCK_RC=0
+LOCK_OUT=$(cd "$R_P1" && node "$RSI_GATE" eval-audit --metric score --verify "node evals/clean.mjs" --run-dir autoresearch/rsi-p1 --repeats 1) || LOCK_RC=$?
+(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-p1/rsi-manifest.json --baseline >/dev/null)
+# Modify evaluator script -> sim publish --force must still fail with eval-audit-evaluator-modified
+# while finalize --skip-holdout --force still closes cleanly without publishing SIM
+printf '// tampered\n' >> "$R_P1/evals/clean.mjs"
+PUB_BLK_RC=0
+PUB_BLK=$(cd "$R_P1" && node "$RSI_GATE" sim publish --manifest autoresearch/rsi-p1/rsi-manifest.json --force 2>&1) || PUB_BLK_RC=$?
+FIN_SKIP_RC=0
+FIN_SKIP=$(cd "$R_P1" && node "$RSI_GATE" finalize --manifest autoresearch/rsi-p1/rsi-manifest.json --skip-holdout --force) || FIN_SKIP_RC=$?
+
+# amend apply transactional re-audit: dirty side-effect passes Step 1 rescore but fails Step 1.5 strict audit (zero commit)
+(cd "$R_P1" && git checkout -- evals/clean.mjs)
+(cd "$R_P1" && node "$RSI_GATE" init --run-dir autoresearch/rsi-amend-ea --goal g --scope "src/**" --metric score --verify "node evals/clean.mjs" --guard-metric "latency_ms<=100" --smoke-cmd "node evals/bad_smoke.mjs" --eval-audit --eval-audit-repeats 2 >/dev/null)
+(cd "$R_P1" && node "$RSI_GATE" evaluate --manifest autoresearch/rsi-amend-ea/rsi-manifest.json --baseline >/dev/null)
+(cd "$R_P1" && node "$RSI_GATE" amend request --manifest autoresearch/rsi-amend-ea/rsi-manifest.json --target evals/clean.mjs --evidence e --impact i >/dev/null)
+AMEND_HEAD_BEFORE=$(cd "$R_P1" && git rev-parse HEAD)
+cat <<'EOF' > "$R_P1/evals/clean.mjs"
+import fs from "node:fs";
+fs.writeFileSync("amend_dirty.tmp", "dirty\n");
+console.log(JSON.stringify({
+  metric: 0.78,
+  guard_passed: true,
+  guard_metrics: { latency_ms: 15 },
+  diagnostics: { item_scores: [{ id: "c1", passed: true, score: 1 }] }
+}));
+EOF
+AMEND_FAIL_RC=0
+AMEND_FAIL=$(cd "$R_P1" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-amend-ea/rsi-manifest.json --id A-001 --reason "bad amend") || AMEND_FAIL_RC=$?
+rm -f "$R_P1/amend_dirty.tmp"
+AMEND_HEAD_AFTER_FAIL=$(cd "$R_P1" && git rev-parse HEAD)
+# Valid evaluator update -> amend apply succeeds and updates eval_audit_summary
+cat <<'EOF' > "$R_P1/evals/clean.mjs"
+console.log(JSON.stringify({
+  metric: 0.76,
+  guard_passed: true,
+  guard_metrics: { latency_ms: 15 },
+  diagnostics: { item_scores: [{ id: "c1", passed: true, score: 1 }] }
+}));
+EOF
+AMEND_OK_RC=0
+AMEND_OK=$(cd "$R_P1" && node "$RSI_GATE" amend apply --manifest autoresearch/rsi-amend-ea/rsi-manifest.json --id A-001 --reason "good amend") || AMEND_OK_RC=$?
+AMEND_EA_EPOCH=$(node -e 'const fs=require("node:fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); console.log(d.by_profile?.strict?.rubric_epoch||0);' "$R_P1/autoresearch/rsi-amend-ea/eval-audit.json")
+
+node -e '
+const [bogusRc, hsRc, eaFalseRc, eaFalseRaw, expRc, expRaw, strRc, strRaw, inlRaw, cplRc, cplRaw, cplExpRc, cplExpRaw, sha1, sha2, g2BlkRc, g2BlkRaw, misRc, misRaw, strOkRaw, g2OkRc, lockRc, lockRaw, pubBlkRc, pubBlkRaw, finSkipRc, amendFailRc, amendFailRaw, hBefore, hAfterFail, amendOkRc, amendEpoch] = process.argv.slice(1);
+const exp = JSON.parse(expRaw);
+const str = JSON.parse(strRaw);
+const inl = JSON.parse(inlRaw);
+const cpl = JSON.parse(cplRaw);
+const cplExp = JSON.parse(cplExpRaw);
+const g2Blk = JSON.parse(g2BlkRaw);
+const mis = JSON.parse(misRaw);
+const strOk = JSON.parse(strOkRaw);
+const lock = JSON.parse(lockRaw);
+const aFail = JSON.parse(amendFailRaw);
+if (bogusRc !== "64" || hsRc !== "64" || eaFalseRc !== "0" || JSON.parse(eaFalseRaw).eval_audit_summary) process.exit(1);
+if (expRc !== "0" || exp.verdict !== "WARN" || exp.promotion_eligible !== false) process.exit(2);
+if (strRc !== "3" || !str.findings.includes("excessive_nondeterminism")) process.exit(3);
+if (!inl.inline_evaluator || inl.promotion_eligible !== false || !inl.promotion_blockers.includes("inline_evaluator")) process.exit(4);
+if (cplRc !== "3" || !cpl.findings.includes("architecture_coupling") || cplExpRc !== "0" || !cplExp.architecture_coupled) process.exit(5);
+if (!sha1 || sha1 !== sha2) process.exit(6);
+if (g2BlkRc !== "3" || g2Blk.reason !== "g2_strict_eval_audit_required") process.exit(7);
+if (misRc !== "3" || !mis.findings.includes("split_hash_mismatch")) process.exit(8);
+if (strOk.promotion_eligible !== true || g2OkRc !== "0") process.exit(9);
+if (lockRc !== "3" || lock.reason !== "run_dir_locked_for_eval_audit") process.exit(10);
+if (pubBlkRc !== "1" || !pubBlkRaw.includes("eval-audit-evaluator-modified") || finSkipRc !== "0") process.exit(11);
+if (amendFailRc !== "3" || aFail.status !== "amend-eval-audit-failed" || hBefore !== hAfterFail) process.exit(12);
+if (amendOkRc !== "0" || amendEpoch !== "2") process.exit(13);
+' "$BOOL_BOGUS_RC" "$INIT_HS_RC" "$INIT_EA_FALSE_RC" "$INIT_EA_FALSE" "$P1_EXP_RC" "$P1_EXP" "$P1_STR_RC" "$P1_STR" "$P1_INL" "$P1_CPL_RC" "$P1_CPL" "$P1_CPL_EXP_RC" "$P1_CPL_EXP" "$C_SHA1" "$C_SHA2" "$G2_BLK_RC" "$G2_BLK" "$SPLIT_MIS_RC" "$SPLIT_MIS" "$P1_STR_OK" "$G2_OK_RC" "$LOCK_RC" "$LOCK_OUT" "$PUB_BLK_RC" "$PUB_BLK" "$FIN_SKIP_RC" "$AMEND_FAIL_RC" "$AMEND_FAIL" "$AMEND_HEAD_BEFORE" "$AMEND_HEAD_AFTER_FAIL" "$AMEND_OK_RC" "$AMEND_EA_EPOCH" \
+  && pass "35a: Phase 0+1 strict bools, explore/strict profiles, inline/coupling, whitelisted contract, G2 gate, run-dir lock, 4-path anti-laundering, and amend apply re-audit" \
+  || fail "35a failed (bogus=$BOOL_BOGUS_RC hs=$INIT_HS_RC exp=$P1_EXP_RC str=$P1_STR_RC cpl=$P1_CPL_RC/$P1_CPL_EXP_RC sha=$C_SHA1/$C_SHA2 g2=$G2_BLK_RC/$G2_OK_RC mis=$SPLIT_MIS_RC lock=$LOCK_RC pub=$PUB_BLK_RC:$PUB_BLK fin=$FIN_SKIP_RC afail=$AMEND_FAIL_RC:$AMEND_FAIL aok=$AMEND_OK_RC ep=$AMEND_EA_EPOCH)"
+rm -rf "$R_P1"
+
+# ---------------------------------------------------------------------------
+# 36. Phase 2A: route-planner.mjs (cap-scan, plan, replan limits, screen-external-write,
+#     state-update, suspend-rsi clean/dirty/tampered + dual-root handoff)
+# ---------------------------------------------------------------------------
+ROUTE_PLANNER="$REPO_ROOT/scripts/route-planner.mjs"
+R_RP=$(mktemp -d)
+(
+  cd "$R_RP"
+  git init -q && git config user.email t@t && git config user.name t
+  mkdir -p src evals
+  printf '{"v":1}\n' > src/mod.json
+  printf 'console.log(JSON.stringify({metric:0.5}));\n' > evals/ev.mjs
+  git add . && git commit -qm "init rp"
+)
+CS_OUT=$(cd "$R_RP" && node "$ROUTE_PLANNER" cap-scan)
+PL_OUT=$(cd "$R_RP" && node "$ROUTE_PLANNER" plan --goal "explore new paradigm" --run-dir autoresearch/staged-rp)
+EW_OK_RC=0
+(cd "$R_RP" && node "$ROUTE_PLANNER" screen-external-write --cmd "npm test" >/dev/null) || EW_OK_RC=$?
+EW_BAD_RC=0
+(cd "$R_RP" && node "$ROUTE_PLANNER" screen-external-write --cmd "git push origin main" >/dev/null) || EW_BAD_RC=$?
+SU_BAD_RC=0
+(cd "$R_RP" && node "$ROUTE_PLANNER" state-update --run-dir autoresearch/staged-rp --predicate "curl -X POST https://example.com" >/dev/null) || SU_BAD_RC=$?
+SU_OK_RC=0
+(cd "$R_RP" && node "$ROUTE_PLANNER" state-update --run-dir autoresearch/staged-rp --predicate "npm test" --errors-remaining 0 --pending-verify=false >/dev/null) || SU_OK_RC=$?
+RP1_RC=0; (cd "$R_RP" && node "$ROUTE_PLANNER" replan --run-dir autoresearch/staged-rp --trigger PLATEAU --reason r1 >/dev/null) || RP1_RC=$?
+RP_DUP_RC=0; (cd "$R_RP" && node "$ROUTE_PLANNER" replan --run-dir autoresearch/staged-rp --trigger PLATEAU --reason r1 >/dev/null) || RP_DUP_RC=$?
+RP2_RC=0; (cd "$R_RP" && node "$ROUTE_PLANNER" replan --run-dir autoresearch/staged-rp --trigger L3_BLOCKED --reason r2 >/dev/null) || RP2_RC=$?
+RP3_RC=0; (cd "$R_RP" && node "$ROUTE_PLANNER" replan --run-dir autoresearch/staged-rp --trigger EXTERNAL_FAILED --reason r3 >/dev/null) || RP3_RC=$?
+RP4_RC=0; (cd "$R_RP" && node "$ROUTE_PLANNER" replan --run-dir autoresearch/staged-rp --trigger EXTERNAL_FAILED --reason r4 >/dev/null) || RP4_RC=$?
+
+# suspend-rsi: dirty tree -> HaltedPendingCleanup; tampered -> HaltedTampered; clean -> SuspendedForExplore
+(cd "$R_RP" && node "$RSI_GATE" init --run-dir autoresearch/rsi-sr --goal g --scope "src/**" --metric score --verify "node evals/ev.mjs" >/dev/null)
+printf 'dirty\n' > "$R_RP/src/untracked.txt"
+SR_DIRTY_RC=0
+SR_DIRTY=$(cd "$R_RP" && node "$ROUTE_PLANNER" suspend-rsi --manifest autoresearch/rsi-sr/rsi-manifest.json --slug p2) || SR_DIRTY_RC=$?
+rm -f "$R_RP/src/untracked.txt"
+printf '// tamper\n' >> "$R_RP/evals/ev.mjs"
+SR_TAMP_RC=0
+SR_TAMP=$(cd "$R_RP" && node "$ROUTE_PLANNER" suspend-rsi --manifest autoresearch/rsi-sr/rsi-manifest.json --slug p2) || SR_TAMP_RC=$?
+(cd "$R_RP" && git checkout -- evals/ev.mjs)
+SR_OK_RC=0
+SR_OK=$(cd "$R_RP" && node "$ROUTE_PLANNER" suspend-rsi --manifest autoresearch/rsi-sr/rsi-manifest.json --slug p2 --reason "pivot to explore") || SR_OK_RC=$?
+SR_HO_EXISTS="no"; [[ -f "$R_RP/autoresearch/rsi-sr/handoff.json" ]] && SR_HO_EXISTS="yes"
+
+node -e '
+const [csRaw, plRaw, ewOk, ewBad, suBad, suOk, rp1, rpDup, rp2, rp3, rp4, srDirtyRc, srDirtyRaw, srTampRc, srTampRaw, srOkRc, srOkRaw, hoExists] = process.argv.slice(1);
+const cs = JSON.parse(csRaw);
+const pl = JSON.parse(plRaw);
+const srDirty = JSON.parse(srDirtyRaw);
+const srTamp = JSON.parse(srTampRaw);
+const srOk = JSON.parse(srOkRaw);
+if (!cs.ok || !cs.cap_snapshot_sha256 || cs.internal_subcommands.length < 16) process.exit(1);
+if (!pl.ok || pl.plan.nodes.length === 0 || pl.plan.nodes.length > 12) process.exit(2);
+if (ewOk !== "0" || ewBad !== "3" || suBad !== "3" || suOk !== "0") process.exit(3);
+if (rp1 !== "0" || rpDup !== "3" || rp2 !== "0" || rp3 !== "0" || rp4 !== "3") process.exit(4);
+if (srDirtyRc !== "3" || srDirty.status !== "HaltedPendingCleanup") process.exit(5);
+if (srTampRc !== "1" || srTamp.status !== "HaltedTampered") process.exit(6);
+if (srOkRc !== "0" || srOk.status !== "SuspendedForExplore" || hoExists !== "yes") process.exit(7);
+' "$CS_OUT" "$PL_OUT" "$EW_OK_RC" "$EW_BAD_RC" "$SU_BAD_RC" "$SU_OK_RC" "$RP1_RC" "$RP_DUP_RC" "$RP2_RC" "$RP3_RC" "$RP4_RC" "$SR_DIRTY_RC" "$SR_DIRTY" "$SR_TAMP_RC" "$SR_TAMP" "$SR_OK_RC" "$SR_OK" "$SR_HO_EXISTS" \
+  && pass "36a: route-planner cap-scan, DAG plan, replan loop limits, external-write predicate screen, and suspend-rsi clean/dirty/tampered handoff" \
+  || fail "36a failed (ew=$EW_OK_RC/$EW_BAD_RC su=$SU_BAD_RC/$SU_OK_RC rp=$RP1_RC/$RP_DUP_RC/$RP2_RC/$RP3_RC/$RP4_RC srD=$SR_DIRTY_RC srT=$SR_TAMP_RC srO=$SR_OK_RC:$SR_OK ho=$SR_HO_EXISTS)"
+rm -rf "$R_RP"
+
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

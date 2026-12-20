@@ -653,6 +653,20 @@ assert_contains '"deny"' "$CW3_EA_V" "eval-audit: codex denies --verify reading 
 assert_contains '"deny"' "$CW3_EA_H" "eval-audit: codex denies --holdout-split holdout"
 assert_contains '"deny"' "$CW3_EA_O" "eval-audit: codex denies --out holdout"
 assert_not_contains '"deny"' "$CW3_EA_INIT" "eval-audit: codex allows init --eval-audit boolean flag"
+CW3_P0_INIT=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" init --run-dir autoresearch/rsi-cw21 --goal g --scope \\\"src/**\\\" --metric m --verify \\\"cat holdout/sealed.json\\\"\"}}" "$CODEX_W21")
+CW3_P0_CA=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" contract amend --run-dir autoresearch/rsi-cw21 --reason r\"}}" "$CODEX_W21")
+CW3_P0_BP=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/rsi-gate.mjs\\\" finalize --manifest autoresearch/rsi-cw21/rsi-manifest.json --ack-eval-audit-bypass\"}}" "$CODEX_W21")
+CW3_P0_OC=$(run_hook eval-guard.cjs "{\"tool_name\":\"write_file\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"file_path\":\"$CODEX_W21/autoresearch/rsi-cw21/outcome-contract.json\",\"content\":\"{}\"}}" "$CODEX_W21")
+assert_contains '"deny"' "$CW3_P0_INIT" "Phase 0: codex denies init --verify reading holdout"
+assert_contains '"ask"' "$CW3_P0_CA" "Phase 0: codex asks on contract amend"
+assert_contains '"ask"' "$CW3_P0_BP" "Phase 0: codex asks on --ack-eval-audit-bypass"
+assert_contains '"deny"' "$CW3_P0_OC" "Phase 0: codex denies write to outcome-contract.json"
+CX_P2_RP=$(run_hook eval-guard.cjs "{\"tool_name\":\"Bash\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"command\":\"node \\\"$REPO_ROOT/scripts/route-planner.mjs\\\" state-update --run-dir autoresearch/rsi-cw21 --predicate \\\"git push origin main\\\"\"}}" "$CODEX_W21")
+CX_P2_MCP=$(run_hook eval-guard.cjs "{\"tool_name\":\"call_mcp_tool\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"ServerName\":\"srv\",\"ToolName\":\"t\"}}" "$CODEX_W21")
+CX_P2_BI=$(run_hook eval-guard.cjs "{\"tool_name\":\"Skill\",\"cwd\":\"$CODEX_W21\",\"tool_input\":{\"skill\":\"autoresearch:discover\"}}" "$CODEX_W21")
+assert_contains '"deny"' "$CX_P2_RP" "Phase 2B: codex denies route-planner external-write predicate"
+assert_contains '"ask"' "$CX_P2_MCP" "Phase 2B: codex asks on unauthorized call_mcp_tool"
+assert_not_contains '"deny"' "$CX_P2_BI" "Phase 2B: codex allows builtin autoresearch:discover Skill"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

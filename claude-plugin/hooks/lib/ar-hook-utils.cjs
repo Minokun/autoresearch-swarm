@@ -533,6 +533,16 @@ function isClosedRsiDir(subdir) {
 
   // Non-RSI subcommands (reason, improve, discover, probe, etc.) finish by
   // writing handoff.json with a terminal status and have no .ar-active marker.
+  // An open (or corrupt) outcome-contract.json without a closed rsi-manifest.json stays active.
+  const contractPath = path.join(subdir, 'outcome-contract.json');
+  if (fs.existsSync(contractPath)) {
+    try {
+      const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+      if (!c || c.status !== 'closed') return false;
+    } catch {
+      return false;
+    }
+  }
   if (!fs.existsSync(path.join(subdir, '.ar-active'))) {
     const handoffPath = path.join(subdir, 'handoff.json');
     if (fs.existsSync(handoffPath)) {
@@ -600,8 +610,30 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
     if (f.endsWith('.tsv')) tsvFile = fp;
   }
 
-  if (dirLatest <= 0) return null;
-  return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
+  let contractState = null;
+  let contractMtime = 0;
+  const manifestPath = path.join(subdir, 'rsi-manifest.json');
+  const contractPath = path.join(subdir, 'outcome-contract.json');
+  if (!fs.existsSync(manifestPath) && fs.existsSync(contractPath)) {
+    try {
+      contractMtime = fs.statSync(contractPath).mtimeMs || now;
+      const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+      if (c && c.status !== 'closed') contractState = 'open';
+    } catch {
+      contractState = 'corrupt';
+      contractMtime = contractMtime || now;
+    }
+  }
+
+  if (dirLatest <= 0 && !contractState) return null;
+  return {
+    dir: subdir,
+    stateFile,
+    tsvFile,
+    mtime: dirLatest || contractMtime || now,
+    isWorktree,
+    ...(contractState ? { contractState } : {}),
+  };
 }
 
 /** Detect whether cwd is inside a git repository or linked git worktree. */
@@ -639,34 +671,35 @@ function resolveGitWorktreeContext(cwd) {
   }
 }
 
-/** Find the freshest active autoresearch run across local, worktree registry, and origin repo. */
-function findActiveRun(cwd, ttlMs) {
-  if (process.env.AR_ACTIVE === '1') {
-    return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
-  }
+/** Find all active autoresearch runs across local, worktree registry, and origin repo (newest first). */
+function findActiveRuns(cwd, ttlMs) {
   const maxAge = typeof ttlMs === 'number'
     ? ttlMs
     : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
   const now = Date.now();
 
-  let best = null;
-  let bestMtime = 0;
+  const runs = [];
   const seenDirs = new Set();
+
+  if (process.env.AR_ACTIVE === '1') {
+    const arDir = path.join(cwd, 'autoresearch');
+    seenDirs.add(realpathSafe(arDir));
+    runs.push({ dir: arDir, stateFile: null, tsvFile: null, mtime: now });
+  }
 
   const consider = (cand) => {
     if (!cand) return;
     const key = realpathSafe(cand.dir);
     if (seenDirs.has(key)) return;
     seenDirs.add(key);
-    if (cand.mtime > bestMtime) {
-      bestMtime = cand.mtime;
-      best = {
-        dir: cand.dir,
-        stateFile: cand.stateFile,
-        tsvFile: cand.tsvFile,
-        ...(cand.isWorktree ? { isWorktree: true } : {})
-      };
-    }
+    runs.push({
+      dir: cand.dir,
+      stateFile: cand.stateFile,
+      tsvFile: cand.tsvFile,
+      mtime: cand.mtime || 0,
+      ...(cand.isWorktree ? { isWorktree: true } : {}),
+      ...(cand.contractState ? { contractState: cand.contractState } : {}),
+    });
   };
 
   const scanArDir = (arDir, markAsWorktree) => {
@@ -706,7 +739,14 @@ function findActiveRun(cwd, ttlMs) {
     }
   }
 
-  return best;
+  runs.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  return runs;
+}
+
+/** Find the freshest active autoresearch run across local, worktree registry, and origin repo. */
+function findActiveRun(cwd, ttlMs) {
+  const runs = findActiveRuns(cwd, ttlMs);
+  return runs[0] || null;
 }
 
 function failOpen(hookName, category) {
@@ -778,5 +818,6 @@ module.exports = {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  findActiveRuns,
   failOpen
 };

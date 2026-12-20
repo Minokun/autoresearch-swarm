@@ -769,13 +769,22 @@ const res = {
   ea_h: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" eval-audit --metric score --verify "echo 1" --holdout-split holdout/sealed.json` } })?.decision,
   ea_o: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" eval-audit --metric score --verify "echo 1" --out holdout/report.json` } })?.decision,
   ea_i: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" init --run-dir autoresearch/rsi-dsh --goal g --scope "src/**" --metric m --verify "echo 1" --eval-audit` } })?.decision,
+  p0_init: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" init --run-dir autoresearch/rsi-dsh --goal g --scope "src/**" --metric m --verify "cat holdout/sealed.json"` } })?.decision,
+  p0_ca: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" contract amend --run-dir autoresearch/rsi-dsh --reason r` } })?.decision,
+  p0_bp: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" finalize --manifest autoresearch/rsi-dsh/rsi-manifest.json --ack-eval-audit-bypass` } })?.decision,
+  p0_oc: evaluateToolCall({ toolName: "str_replace_editor", cwd: ws, args: { command: "create", path: path.join(ws, "autoresearch", "rsi-dsh", "outcome-contract.json") } })?.decision,
+  p0_ff: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/rsi-gate.mjs" finalize --manifest autoresearch/rsi-dsh/rsi-manifest.json --force=false --skip-holdout` } })?.decision,
+  p2_rp: evaluateToolCall({ toolName: "bash", cwd: ws, args: { command: `node "${root}/scripts/route-planner.mjs" state-update --run-dir autoresearch/rsi-dsh --predicate "git push origin main"` } })?.decision,
+  p2_mcp: evaluateToolCall({ toolName: "call_mcp_tool", cwd: ws, args: { ServerName: "srv", ToolName: "t" } })?.decision,
+  p2_bi: evaluateToolCall({ toolName: "Skill", cwd: ws, args: { skill: "autoresearch:discover" } })?.decision,
+  p2_pol: evaluateToolCall({ toolName: "str_replace_editor", cwd: (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-z-")); return d; })(), args: { command: "create", path: "autoresearch/external-caps-policy.json" } })?.decision,
 };
 fs.rmSync(ws, { recursive: true, force: true });
 console.log(JSON.stringify(res));
 ' "$REPO_ROOT/dsh-plugin/lib/eval-guard-core.js" "$REPO_ROOT" 2>&1 || true)
-node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r.prom!=="ask"||r.pcmd!=="deny"||r.ea_v!=="deny"||r.ea_h!=="deny"||r.ea_o!=="deny"||r.ea_i==="deny"||r.ea_i==="ask") process.exit(1);' "$DSH_W3_OUT" \
-  && pass "Wave 3 + eval-audit: dsh locks probes/pareto, denies eval-audit holdout verify/split/out, allows init --eval-audit" \
-  || fail "Wave 3 + eval-audit: dsh check failed (got: $DSH_W3_OUT)"
+node -e 'const r=JSON.parse(process.argv[1]); if(r.pr!=="deny"||r.pf!=="deny"||r.prom!=="ask"||r.pcmd!=="deny"||r.ea_v!=="deny"||r.ea_h!=="deny"||r.ea_o!=="deny"||r.ea_i==="deny"||r.ea_i==="ask"||r.p0_init!=="deny"||r.p0_ca!=="ask"||r.p0_bp!=="ask"||r.p0_oc!=="deny"||r.p0_ff==="deny"||r.p0_ff==="ask"||r.p2_rp!=="deny"||r.p2_mcp!=="ask"||r.p2_bi!=="allow"||r.p2_pol!=="deny") process.exit(1);' "$DSH_W3_OUT" \
+  && pass "Wave 3 + eval-audit + Phase 0 + Phase 2B: dsh enforces full guard parity" \
+  || fail "Wave 3 + eval-audit + Phase 0 + Phase 2B: dsh check failed (got: $DSH_W3_OUT)"
 
 printf '\n=== Results: %d/%d passed ===' "$PASS" "$TOTAL"
 if [[ "$FAIL" -gt 0 ]]; then printf ' (%d FAILED)\n' "$FAIL"; exit 1; else printf ' (all passed)\n'; exit 0; fi

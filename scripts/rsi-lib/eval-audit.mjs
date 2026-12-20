@@ -1,11 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { realpathSafe, sha256File, toPosix, writeJsonAtomic } from './locks.mjs';
+import {
+  canonicalJson,
+  evalAuditLockPathForRun,
+  realpathSafe,
+  sha256FileChunked,
+  toPosix,
+  withFileLock,
+  writeJsonAtomic,
+} from './locks.mjs';
 import { computeGuardMargins, parseNumericMetric } from './drift.mjs';
 import { isProtectedEvalPath, REPAIR_PATCH_REL_RE } from './stones.mjs';
 import { extractObjectivesFromEval } from './pareto.mjs';
+import {
+  computeContractSha256,
+  contractPathForRun,
+  loadContract,
+  resolveRunDirInsideAutoresearch,
+} from './contract.mjs';
 
+export const EVAL_AUDIT_FILE = 'eval-audit.json';
 export const EVAL_AUDIT_MAX_REPEATS = 5;
 export const EVAL_AUDIT_DEFAULT_REPEATS = 2;
 export const EVAL_AUDIT_MAX_SPLIT_BYTES = 20 * 1024 * 1024;
@@ -13,10 +28,16 @@ export const EVAL_AUDIT_MIN_SPLIT_POWER = 10;
 export const EVAL_AUDIT_NOISE_WARN_REL_SPREAD = 0.02;
 export const EVAL_AUDIT_SLOW_MEDIAN_MS = 15000;
 
-const CONTROL_PLANE_OUT_RE = /(?:^|\/)(?:rsi-manifest\.json|guard-margins\.jsonl|guard-margin-drift\.json|pareto-frontier\.json|holdout-ledger\.json|LEARNINGS\.utility\.json|probes\/index\.json)$/i;
+const CONTROL_PLANE_OUT_RE = /(?:^|\/)(?:rsi-manifest\.json|guard-margins\.jsonl|guard-margin-drift\.json|pareto-frontier\.json|holdout-ledger\.json|LEARNINGS\.utility\.json|outcome-contract\.json|eval-audit\.json|route-plan\.json|orchestrator-state\.json|external-caps-policy\.json|probes\/index\.json)$/i;
 const GUARD_RULE_KEY_RE = /^([A-Za-z0-9_.:-]+)\s*(<=|>=|==|!=|<|>)\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/;
 const SPLIT_ID_KEYS = ['id', 'case_id', 'uid', 'sample_id'];
 const SPLIT_CONTAINER_KEYS = ['items', 'cases', 'samples', 'data'];
+
+const INLINE_INTERPRETER_EXES = new Set(['node', 'bun', 'deno', 'python', 'python3', 'ruby', 'perl']);
+const INLINE_FLAG_RE = /^(?:-(?:e|p|c|r)|--eval(?:=|$)|--print(?:=|$)|--command(?:=|$))/;
+const INLINE_SHORT_BUNDLE_RE = /^-[a-zA-Z]*[epcr][a-zA-Z]*$/;
+const PRIVATE_CACHE_RE = /(?:^|[\s'"`\/\\])(?:__pycache__|\.pytest_cache|\.mypy_cache|\.cache\/|offline_cache[^\s'"`]*|[^\s'"`]+\.pkl\b)/i;
+const IMPORT_LINE_RE = /(?:^\s*(?:from\s+([A-Za-z0-9_./-]+)\s+import|import\s+([A-Za-z0-9_.,\s-]+))|\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s+.*?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\))/gm;
 
 const SCAFFOLD_TEMPLATE = {
   metric: 0.0,
@@ -39,11 +60,18 @@ function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
 }
 
-function canonicalJson(val) {
-  if (val === null || typeof val !== 'object') return JSON.stringify(val);
-  if (Array.isArray(val)) return '[' + val.map((v) => canonicalJson(v)).join(',') + ']';
-  const keys = Object.keys(val).sort();
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(val[k])).join(',') + '}';
+export function evalAuditPathForRun(runDirAbs) {
+  return path.join(runDirAbs, EVAL_AUDIT_FILE);
+}
+
+export function computeCommandHashes(cmds = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(cmds)) {
+    if (v && String(v).trim()) {
+      out[k] = sha256Hex(String(v).trim());
+    }
+  }
+  return out;
 }
 
 function hashSplitRecord(rec) {
@@ -184,7 +212,7 @@ function normalizeStatusSnapshot(repoRoot, statusObj) {
     : [];
   const trackedHashes = {};
   for (const f of tracked) {
-    trackedHashes[f] = sha256File(path.resolve(repoRoot, f));
+    trackedHashes[f] = sha256FileChunked(path.resolve(repoRoot, f));
   }
   const untracked = Array.isArray(statusObj?.untracked)
     ? [...new Set(statusObj.untracked.map((f) => toPosix(f)).filter(Boolean))].sort()
@@ -221,11 +249,137 @@ function unpackCommandRefs(rawRefs) {
   };
 }
 
+function tokenizeShellWords(cmd) {
+  const words = [];
+  const re = /(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+))/g;
+  const text = String(cmd || '');
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    words.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  return words.filter(Boolean);
+}
+
 function tokenizeCommand(cmd) {
   return String(cmd || '')
     .split(/[\s'"`()\[\]{}<>|;&=]+/)
     .map((t) => t.trim())
     .filter(Boolean);
+}
+
+export function detectInlineEvaluator(cmd) {
+  const segments = String(cmd || '').split(/(?:&&|\|\||;|\|)/);
+  for (const seg of segments) {
+    const words = tokenizeShellWords(seg);
+    if (words.length === 0) continue;
+    let idx = 0;
+    while (idx < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx])) idx += 1;
+    if (idx >= words.length) continue;
+    if (words[idx] === 'env') {
+      idx += 1;
+      while (idx < words.length && (words[idx].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx]))) idx += 1;
+    }
+    if (idx >= words.length) continue;
+    const exe = path.basename(words[idx]).toLowerCase();
+    const rest = words.slice(idx + 1);
+    if (INLINE_INTERPRETER_EXES.has(exe)) {
+      for (const tok of rest) {
+        if (tok === '--') break;
+        if (INLINE_FLAG_RE.test(tok) || (tok.startsWith('-') && !tok.startsWith('--') && INLINE_SHORT_BUNDLE_RE.test(tok))) {
+          return { inline: true, reason: `inline_${exe}` };
+        }
+      }
+    } else if (exe === 'php') {
+      for (const tok of rest) {
+        if (tok === '--') break;
+        if (tok === '-r' || tok.startsWith('-r') || (tok.startsWith('-') && !tok.startsWith('--') && /^-[a-zA-Z]*r/.test(tok))) {
+          return { inline: true, reason: 'inline_php' };
+        }
+      }
+    } else if (exe === 'sh' || exe === 'bash' || exe === 'zsh') {
+      for (const tok of rest) {
+        if (tok === '--') break;
+        if (tok === '-c' || (tok.startsWith('-') && !tok.startsWith('--') && /^-[a-zA-Z]*c/.test(tok))) {
+          return { inline: true, reason: `inline_${exe}` };
+        }
+      }
+    }
+  }
+  return { inline: false, reason: null };
+}
+
+function legacyStaticCheckMatches(spec, legacyScope, scriptDirRel, matchesAnyGlob) {
+  const cleaned = String(spec || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!cleaned) return null;
+  const candidates = new Set([toPosix(cleaned), toPosix(cleaned.replace(/\./g, '/'))]);
+  if (cleaned.startsWith('.')) {
+    candidates.add(toPosix(path.posix.normalize(path.posix.join(scriptDirRel || '.', cleaned))));
+  }
+  for (const c of candidates) {
+    if (!c) continue;
+    for (const ext of ['', '.js', '.mjs', '.cjs', '.ts', '.py']) {
+      if (matchesAnyGlob(`${c}${ext}`, legacyScope)) return `${c}${ext}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * 1-hop static lexical coupling check on referenced evaluator scripts against --legacy-scope.
+ * Does not cover dynamic importlib/subprocess/multi-hop helpers or env-driven caches.
+ */
+export function checkArchitectureCoupling(repoRoot, repoFiles, legacyScope, matchesAnyGlob) {
+  const hits = [];
+  if (!Array.isArray(legacyScope) || legacyScope.length === 0 || typeof matchesAnyGlob !== 'function') {
+    return hits;
+  }
+  const seen = new Set();
+  for (const rawRel of repoFiles || []) {
+    const rel = toPosix(rawRel);
+    if (!rel || seen.has(rel)) continue;
+    seen.add(rel);
+    const abs = path.resolve(repoRoot, rel);
+    if (!fs.existsSync(abs)) continue;
+    let st;
+    try {
+      st = fs.statSync(abs);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size > 1024 * 1024) continue;
+    let text = '';
+    try {
+      text = fs.readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const scriptDirRel = toPosix(path.posix.dirname(rel));
+    IMPORT_LINE_RE.lastIndex = 0;
+    let m;
+    while ((m = IMPORT_LINE_RE.exec(text)) !== null) {
+      const rawSpec = m[1] || m[2] || m[3] || m[4] || m[5] || '';
+      const specs = m[2] ? rawSpec.split(',').map((s) => s.trim().split(/\s+as\s+/)[0]) : [rawSpec];
+      for (const spec of specs) {
+        const hitPath = legacyStaticCheckMatches(spec, legacyScope, scriptDirRel, matchesAnyGlob);
+        if (hitPath) {
+          hits.push({ file: rel, rule: 'legacy_scope_import' });
+          break;
+        }
+      }
+      if (hits.some((h) => h.file === rel && h.rule === 'legacy_scope_import')) break;
+    }
+    if (PRIVATE_CACHE_RE.test(text)) {
+      hits.push({ file: rel, rule: 'private_cache_ref' });
+    }
+    for (const g of legacyScope) {
+      const literalPrefix = toPosix(String(g || '').split(/[*?[\]{}]/)[0]).replace(/\/+$/, '');
+      if (literalPrefix && literalPrefix.length >= 4 && text.includes(literalPrefix)) {
+        hits.push({ file: rel, rule: 'hardcoded_legacy_path' });
+        break;
+      }
+    }
+  }
+  return hits;
 }
 
 function mergeGuardMetricsLocal(target, stagePrefix, stageMetrics, stageMetricVal) {
@@ -289,8 +443,163 @@ function validateOutPath(repoRoot, outPath, holdoutPatterns, matchesHoldout) {
   return { ok: true, absPath: resolved.absReal, relPath: resolved.rel };
 }
 
+export function loadEvalAuditDoc(runDirAbs) {
+  const fp = evalAuditPathForRun(runDirAbs);
+  if (!fs.existsSync(fp)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function collectEvaluatorScriptHashes(repoRoot, commands, extractCommandFileRefs) {
+  const repoFiles = new Set();
+  const externalFiles = new Set();
+  if (typeof extractCommandFileRefs === 'function') {
+    for (const [, cmdVal] of commands) {
+      if (!cmdVal) continue;
+      const refs = unpackCommandRefs(extractCommandFileRefs(cmdVal, repoRoot));
+      for (const r of refs.repoFiles) repoFiles.add(toPosix(r));
+      for (const e of refs.externalFiles) externalFiles.add(toPosix(e));
+    }
+  }
+  const repoHashes = {};
+  for (const rel of Array.from(repoFiles).sort()) {
+    const h = sha256FileChunked(path.resolve(repoRoot, rel));
+    if (h) repoHashes[rel] = h;
+  }
+  const extHashes = {};
+  for (const absPosix of Array.from(externalFiles).sort()) {
+    const h = sha256FileChunked(absPosix);
+    if (h) extHashes[absPosix] = h;
+  }
+  return {
+    repoFiles: repoHashes,
+    externalFiles: extHashes,
+    allRepoList: Array.from(repoFiles).sort(),
+  };
+}
+
+function hashesEqual(a, b) {
+  return canonicalJson(a || {}) === canonicalJson(b || {});
+}
+
+export function verifyReusableCheck6Receipt({
+  repoRoot,
+  evalAuditDoc,
+  contract,
+  commandHashes,
+  evaluatorScriptHashes,
+  devSplitPath,
+  confirmSplitPath,
+}) {
+  if (!evalAuditDoc || !contract) return { ok: false, reason: 'missing_doc_or_contract' };
+  const strictRec = evalAuditDoc.by_profile?.strict || evalAuditDoc.latest || null;
+  const receipt = strictRec?.check6_receipt || null;
+  if (!receipt || typeof receipt !== 'object') return { ok: false, reason: 'missing_receipt' };
+  // 1) status PASS/WARN + overlaps_zero
+  if (!['PASS', 'WARN'].includes(receipt.status) || receipt.overlaps_zero !== true) {
+    return { ok: false, reason: 'receipt_not_clean' };
+  }
+  // 2) contract_sha256 match
+  const expectedContractSha = contract.contract_sha256 || computeContractSha256(contract);
+  if (receipt.contract_sha256 !== expectedContractSha) {
+    return { ok: false, reason: 'receipt_contract_mismatch' };
+  }
+  // 3) holdout hash match
+  const expectedHoldoutSha = contract.split_hashes?.holdout?.content_sha256_only || null;
+  if (expectedHoldoutSha && receipt.split_content_hashes?.holdout !== expectedHoldoutSha) {
+    return { ok: false, reason: 'receipt_holdout_hash_mismatch' };
+  }
+  // 4) live-disk dev/confirm match both receipt and contract
+  for (const [label, rawPath] of [['dev', devSplitPath], ['confirm', confirmSplitPath]]) {
+    const expectedContractSplit = contract.split_hashes?.[label]?.content_sha256 || null;
+    if (!expectedContractSplit) continue;
+    if (!rawPath) return { ok: false, reason: `missing_live_split_${label}` };
+    const resolved = resolveInsideRepo(repoRoot, rawPath);
+    if (!resolved.ok || !fs.existsSync(resolved.absReal)) {
+      return { ok: false, reason: `unreadable_live_split_${label}` };
+    }
+    const liveSha = sha256FileChunked(resolved.absReal);
+    if (liveSha !== expectedContractSplit || liveSha !== receipt.split_content_hashes?.[label]) {
+      return { ok: false, reason: `live_split_mismatch_${label}` };
+    }
+  }
+  // 5) command_hashes & evaluator_script_hashes match
+  if (!hashesEqual(strictRec.command_hashes, commandHashes)) {
+    return { ok: false, reason: 'command_hashes_mismatch' };
+  }
+  if (!hashesEqual(strictRec.evaluator_script_hashes, evaluatorScriptHashes)) {
+    return { ok: false, reason: 'evaluator_script_hashes_mismatch' };
+  }
+  return { ok: true, receipt };
+}
+
+export function persistEvalAuditRecord(runDirAbs, payload, opts = {}) {
+  const fp = evalAuditPathForRun(runDirAbs);
+  const runWrite = () => {
+    const existing = loadEvalAuditDoc(runDirAbs) || {
+      schema_version: '1.0',
+      by_profile: { strict: null, explore: null },
+      latest: null,
+      history: [],
+    };
+    const nextByProfile = {
+      strict: existing.by_profile?.strict || null,
+      explore: existing.by_profile?.explore || null,
+    };
+    const record = {
+      profile: payload.profile,
+      verdict: payload.verdict,
+      ready_for_rsi: payload.ready_for_rsi,
+      promotion_eligible: payload.promotion_eligible,
+      promotion_blockers: payload.promotion_blockers,
+      inline_evaluator: payload.inline_evaluator,
+      architecture_coupled: payload.architecture_coupled,
+      contract_sha256: payload.contract_sha256,
+      command_hashes: payload.command_hashes,
+      evaluator_script_hashes: payload.evaluator_script_hashes,
+      check6_receipt: payload.check6_receipt,
+      audited_at: payload.audited_at,
+      rubric_epoch: opts.rubricEpoch ?? existing.latest?.rubric_epoch ?? 1,
+      summary: payload.summary,
+      checks: payload.checks,
+      findings: payload.findings,
+    };
+    // explore NEVER overwrites by_profile.strict
+    nextByProfile[payload.profile] = record;
+    const prevLatest = existing.latest || null;
+    const history = Array.isArray(existing.history) ? [...existing.history] : [];
+    if (prevLatest) {
+      history.push({
+        profile: prevLatest.profile,
+        verdict: prevLatest.verdict,
+        promotion_eligible: prevLatest.promotion_eligible,
+        contract_sha256: prevLatest.contract_sha256,
+        rubric_epoch: prevLatest.rubric_epoch ?? 1,
+        audited_at: prevLatest.audited_at,
+      });
+    }
+    const nextDoc = {
+      schema_version: '1.0',
+      by_profile: nextByProfile,
+      latest: record,
+      history: history.slice(-30),
+    };
+    writeJsonAtomic(fp, nextDoc);
+    return nextDoc;
+  };
+  if (opts.alreadyLocked) return runWrite();
+  return withFileLock(evalAuditLockPathForRun(runDirAbs), runWrite, { label: 'eval-audit' });
+}
+
 export function runEvalAudit(opts, deps) {
   const repoRoot = realpathSafe(opts.repoRoot);
+  const profile = opts.profile === 'explore' ? 'explore' : 'strict';
+  const isExplore = profile === 'explore';
   const verifyCmd = String(opts.verifyCmd || '').trim();
   const confirmCmd = opts.confirmCmd ? String(opts.confirmCmd).trim() : null;
   const guardCmd = opts.guardCmd ? String(opts.guardCmd).trim() : null;
@@ -303,13 +612,14 @@ export function runEvalAudit(opts, deps) {
     ? opts.guardMetricRules.map((r) => String(r || '').trim()).filter(Boolean)
     : [];
   const scope = Array.isArray(opts.scope) ? opts.scope.map((g) => toPosix(g)).filter(Boolean) : [];
+  const legacyScope = Array.isArray(opts.legacyScope) ? opts.legacyScope.map((g) => toPosix(g)).filter(Boolean) : [];
   const holdoutPatterns = Array.isArray(opts.holdoutPatterns)
     ? opts.holdoutPatterns.map((p) => String(p || '').trim()).filter(Boolean)
     : [];
-  const rawRepeats = opts.repeats !== undefined ? Number(opts.repeats) : EVAL_AUDIT_DEFAULT_REPEATS;
+  const rawRepeats = opts.repeats !== undefined ? Number(opts.repeats) : (isExplore ? 1 : EVAL_AUDIT_DEFAULT_REPEATS);
   const repeats = Number.isFinite(rawRepeats)
     ? Math.min(EVAL_AUDIT_MAX_REPEATS, Math.max(1, Math.floor(rawRepeats)))
-    : EVAL_AUDIT_DEFAULT_REPEATS;
+    : (isExplore ? 1 : EVAL_AUDIT_DEFAULT_REPEATS);
   const rawTimeout = opts.timeoutSec !== undefined ? Number(opts.timeoutSec) : 60;
   const timeoutSec = Number.isFinite(rawTimeout)
     ? Math.min(300, Math.max(1, Math.floor(rawTimeout)))
@@ -340,6 +650,66 @@ export function runEvalAudit(opts, deps) {
     };
   }
 
+  let runDirAbs = null;
+  if (opts.runDir) {
+    const rd = resolveRunDirInsideAutoresearch(repoRoot, opts.runDir);
+    if (!rd.ok) {
+      return {
+        exitCode: 3,
+        payload: { ok: false, reason: rd.reason, error: rd.error },
+      };
+    }
+    runDirAbs = rd.absReal;
+  } else if (opts.runDirAbs) {
+    runDirAbs = realpathSafe(opts.runDirAbs);
+  }
+
+  // CLI lifecycle lock (cmdInit & cmdAmend apply invoke runEvalAudit with inProcess: true)
+  if (runDirAbs && !opts.inProcess) {
+    if (fs.existsSync(path.join(runDirAbs, 'rsi-manifest.json'))) {
+      return {
+        exitCode: 3,
+        payload: {
+          ok: false,
+          reason: 'run_dir_locked_for_eval_audit',
+          error: 'Cannot re-run eval-audit CLI against a run directory that already has rsi-manifest.json.',
+        },
+      };
+    }
+    const existingContract = loadContract(contractPathForRun(runDirAbs));
+    if (existingContract.exists && !existingContract.corrupt && existingContract.contract?.status === 'closed') {
+      return {
+        exitCode: 3,
+        payload: {
+          ok: false,
+          reason: 'run_dir_locked_for_eval_audit',
+          error: 'Cannot re-run eval-audit CLI against a run directory with a closed outcome-contract.json.',
+        },
+      };
+    }
+  }
+
+  let outcomeContract = null;
+  let contractSha256 = null;
+  const contractFilePath = opts.outcomeContractPath
+    ? (path.isAbsolute(opts.outcomeContractPath) ? opts.outcomeContractPath : path.resolve(repoRoot, opts.outcomeContractPath))
+    : (runDirAbs && fs.existsSync(contractPathForRun(runDirAbs)) ? contractPathForRun(runDirAbs) : null);
+  if (contractFilePath) {
+    const cLoaded = loadContract(contractFilePath);
+    if (!cLoaded.exists || cLoaded.corrupt) {
+      return {
+        exitCode: 3,
+        payload: {
+          ok: false,
+          reason: 'outcome_contract_invalid',
+          error: `Outcome contract missing or corrupt: ${contractFilePath}`,
+        },
+      };
+    }
+    outcomeContract = cLoaded.contract;
+    contractSha256 = outcomeContract.contract_sha256 || computeContractSha256(outcomeContract);
+  }
+
   let validatedOut = null;
   if (opts.outPath) {
     validatedOut = validateOutPath(repoRoot, opts.outPath, holdoutPatterns, matchesHoldout);
@@ -353,6 +723,7 @@ export function runEvalAudit(opts, deps) {
 
   const checks = [];
   const findings = [];
+  const promotionBlockers = [];
   const commands = [
     ['verify', verifyCmd],
     ['confirm', confirmCmd],
@@ -360,11 +731,27 @@ export function runEvalAudit(opts, deps) {
     ['smoke-cmd', smokeCmd],
   ].filter(([, cmd]) => Boolean(cmd));
 
-  // Check 1: command_safety_and_leakage
+  const commandHashes = computeCommandHashes({
+    verify: verifyCmd,
+    confirm: confirmCmd,
+    guard: guardCmd,
+    smoke: smokeCmd,
+  });
+  const scriptHashInfo = collectEvaluatorScriptHashes(repoRoot, commands, extractCommandFileRefs);
+  const evaluatorScriptHashes = {
+    repoFiles: scriptHashInfo.repoFiles,
+    externalFiles: scriptHashInfo.externalFiles,
+  };
+
+  // Check 1: command_safety_and_leakage (+ inline detection + 1-hop architecture coupling)
   let commandSafetyOk = true;
   let smokeSafetyOk = true;
+  let inlineEvaluator = false;
+  let architectureCoupled = false;
   const safetyIssues = [];
+  const warnIssues = [];
   let safetyCode = null;
+  const couplingHits = [];
 
   for (const [label, cmdVal] of commands) {
     if (typeof screenCommandJs === 'function') {
@@ -415,24 +802,68 @@ export function runEvalAudit(opts, deps) {
         }
       }
     }
+    if (label !== 'smoke-cmd') {
+      const inl = detectInlineEvaluator(cmdVal);
+      if (inl.inline) {
+        inlineEvaluator = true;
+        if (isExplore) {
+          warnIssues.push(`${label}:${inl.reason}`);
+        } else {
+          promotionBlockers.push('inline_evaluator');
+          warnIssues.push(`${label}:${inl.reason}`);
+        }
+      }
+    }
+    if (label !== 'smoke-cmd' && legacyScope.length > 0) {
+      const hits = checkArchitectureCoupling(repoRoot, repoFiles, legacyScope, matchesAnyGlob);
+      for (const h of hits) couplingHits.push({ label, ...h });
+    }
   }
 
-  if (commandSafetyOk) {
-    checks.push({
-      name: 'command_safety_and_leakage',
-      status: 'PASS',
-      detail: `Screened ${commands.length} command(s); no holdout/protected references or in-scope evaluator scripts detected.`,
-    });
-  } else {
+  if (couplingHits.length > 0) {
+    architectureCoupled = true;
+    const summaryHits = couplingHits.map((h) => `${h.label}:${h.file}:${h.rule}`).join(', ');
+    if (isExplore) {
+      warnIssues.push(`architecture_coupling:${summaryHits}`);
+    } else {
+      commandSafetyOk = false;
+      safetyCode = safetyCode || 'architecture_coupling';
+      safetyIssues.push(`architecture_coupling:${summaryHits}`);
+    }
+  }
+
+  if (!commandSafetyOk) {
     findings.push(safetyCode);
     checks.push({
       name: 'command_safety_and_leakage',
       status: 'FAIL',
       reason: safetyCode,
       detail: safetyIssues.join('; '),
+      inline_evaluator: inlineEvaluator,
+      architecture_coupled: architectureCoupled,
+      ...(couplingHits.length > 0 ? { coupling_hits: couplingHits } : {}),
       recommendation: safetyCode === 'evaluator_inside_scope'
         ? 'Move evaluator scripts outside --scope so edits cannot alter scoring code.'
-        : 'Remove holdout/protected references or unsafe constructs from evaluator commands.',
+        : (safetyCode === 'architecture_coupling'
+          ? 'Decouple evaluator scripts from --legacy-scope internals/caches to keep cross-paradigm comparisons fair.'
+          : 'Remove holdout/protected references or unsafe constructs from evaluator commands.'),
+    });
+  } else if (warnIssues.length > 0) {
+    checks.push({
+      name: 'command_safety_and_leakage',
+      status: 'WARN',
+      detail: `Safety passed with warnings: ${warnIssues.join('; ')}`,
+      inline_evaluator: inlineEvaluator,
+      architecture_coupled: architectureCoupled,
+      ...(couplingHits.length > 0 ? { coupling_hits: couplingHits } : {}),
+    });
+  } else {
+    checks.push({
+      name: 'command_safety_and_leakage',
+      status: 'PASS',
+      detail: `Screened ${commands.length} command(s); no holdout/protected references, inline evaluators, or in-scope/coupled evaluator scripts detected.`,
+      inline_evaluator: false,
+      architecture_coupled: false,
     });
   }
 
@@ -449,7 +880,7 @@ export function runEvalAudit(opts, deps) {
   let dirtyDiff = { dirtyTracked: [], dirtyUntracked: [] };
 
   const preSafe = commandSafetyOk || !safetyIssues.some((s) => s.startsWith('verify:unsafe_command:'));
-  const preStatus = normalizeStatusSnapshot(repoRoot, gitStatusPorcelain(repoRoot));
+  const preStatus = normalizeStatusSnapshot(repoRoot, opts.preStatus || gitStatusPorcelain(repoRoot));
 
   if (!preSafe) {
     verifyOk = false;
@@ -502,7 +933,9 @@ export function runEvalAudit(opts, deps) {
 
   const medianMs = median(verifyElapsedMs);
   const maxMs = verifyElapsedMs.length > 0 ? Math.max(...verifyElapsedMs) : 0;
-  const suggestedTimeoutSec = Math.max(30, Math.ceil((maxMs / 1000) * 3));
+  const suggestedTimeoutSec = isExplore
+    ? Math.min(300, Math.max(60, Math.ceil((maxMs / 1000) * 3)))
+    : Math.max(30, Math.ceil((maxMs / 1000) * 3));
   const isDirty = dirtyDiff.dirtyTracked.length > 0 || dirtyDiff.dirtyUntracked.length > 0;
 
   if (!verifyOk) {
@@ -545,8 +978,8 @@ export function runEvalAudit(opts, deps) {
   } else if (medianMs > EVAL_AUDIT_SLOW_MEDIAN_MS) {
     checks.push({
       name: 'read_only_and_timing',
-      status: 'WARN',
-      detail: `Clean read-only run (${repeats}x), but median runtime ${Math.round(medianMs)}ms exceeds ${EVAL_AUDIT_SLOW_MEDIAN_MS}ms (suggested --timeout ${suggestedTimeoutSec}).`,
+      status: isExplore ? 'INFO' : 'WARN',
+      detail: `Clean read-only run (${repeats}x), median runtime ${Math.round(medianMs)}ms exceeds ${EVAL_AUDIT_SLOW_MEDIAN_MS}ms (suggested --timeout ${suggestedTimeoutSec}).`,
       median_ms: medianMs,
       max_ms: maxMs,
       suggested_timeout_sec: suggestedTimeoutSec,
@@ -594,14 +1027,14 @@ export function runEvalAudit(opts, deps) {
         rel_spread: 0,
         suggested_min_delta: 0,
       });
-    } else if (relSpread <= EVAL_AUDIT_NOISE_WARN_REL_SPREAD) {
+    } else if (relSpread <= EVAL_AUDIT_NOISE_WARN_REL_SPREAD || isExplore) {
       deterministic = false;
       suggestedMinDelta = Number((3 * stddev).toPrecision(3));
       checks.push({
         name: 'determinism_and_noise_floor',
         status: 'WARN',
-        reason: 'stochastic_low_jitter',
-        detail: `Low jitter across ${verifyMetrics.length} runs (spread=${spread.toPrecision(4)}, rel_spread=${(relSpread * 100).toFixed(2)}%, sample_stddev=${stddev.toPrecision(4)}).`,
+        reason: relSpread <= EVAL_AUDIT_NOISE_WARN_REL_SPREAD ? 'stochastic_low_jitter' : 'explore_stochastic_noise',
+        detail: `${isExplore && relSpread > EVAL_AUDIT_NOISE_WARN_REL_SPREAD ? 'Explore profile allows noisy prototype' : 'Low jitter'} across ${verifyMetrics.length} runs (spread=${spread.toPrecision(4)}, rel_spread=${(relSpread * 100).toFixed(2)}%, sample_stddev=${stddev.toPrecision(4)}).`,
         mean,
         spread,
         stddev,
@@ -661,7 +1094,6 @@ export function runEvalAudit(opts, deps) {
       )
     );
 
-    const contractFails = [];
     const invalidRules = [];
     const constrainedKeys = new Set();
     for (const rule of guardMetricRules) {
@@ -674,17 +1106,18 @@ export function runEvalAudit(opts, deps) {
       constrainedKeys.add(key);
       constrainedKeys.add(key.replace(/^(verify|guard)\./, ''));
     }
+    const contractFails = [];
     if (invalidRules.length > 0) {
       contractFails.push(`invalid_guard_rule:${invalidRules.join(',')}`);
     }
     const computedMargins = computeGuardMargins(guardMetricRules, mergedGuard);
     const missingGuardKeys = computedMargins.filter((c) => c.actual === null).map((c) => c.k);
-    if (missingGuardKeys.length > 0) {
+    if (missingGuardKeys.length > 0 && !isExplore) {
       contractFails.push(`guard_metric_key_missing:${missingGuardKeys.join(',')}`);
     }
 
     let paretoMissing = [];
-    if (objectiveMode === 'pareto' && paretoObjectives) {
+    if (objectiveMode === 'pareto' && paretoObjectives && !isExplore) {
       const objRes = extractObjectivesFromEval(firstVerifyParsed, { metric, objectives: paretoObjectives });
       if (!objRes.ok) {
         paretoMissing = objRes.missing || [];
@@ -693,7 +1126,7 @@ export function runEvalAudit(opts, deps) {
     }
 
     if (contractFails.length > 0) {
-      const primaryReason = missingGuardKeys.length > 0
+      const primaryReason = missingGuardKeys.length > 0 && !isExplore
         ? 'guard_metric_key_missing'
         : (paretoMissing.length > 0 ? 'pareto_objectives_missing' : 'guard_metric_rule_invalid');
       findings.push(primaryReason);
@@ -709,10 +1142,13 @@ export function runEvalAudit(opts, deps) {
         recommendation: 'Emit every required guard_metrics / objectives key as a finite number from --verify or --guard.',
       });
     } else {
-      const warnings = [];
+      const notices = [];
       const baselineMetric = verifyMetrics[0];
       if (!hasItemScores && !hasErrorBuckets) {
-        warnings.push('missing_item_scores_and_error_buckets');
+        notices.push('missing_item_scores_and_error_buckets');
+      }
+      if (isExplore && missingGuardKeys.length > 0) {
+        notices.push(`guard_metric_key_missing:${missingGuardKeys.join(',')}`);
       }
       const unconstrainedNumericKeys = [];
       for (const src of [firstVerifyParsed.guard_metrics || {}, guardParsed?.guard_metrics || {}]) {
@@ -725,16 +1161,16 @@ export function runEvalAudit(opts, deps) {
         }
       }
       if (unconstrainedNumericKeys.length > 0) {
-        warnings.push(`unconstrained_guard_metrics:${[...new Set(unconstrainedNumericKeys)].join(',')}`);
+        notices.push(`unconstrained_guard_metrics:${[...new Set(unconstrainedNumericKeys)].join(',')}`);
       }
       if (direction === 'higher_is_better' && (baselineMetric === 1 || baselineMetric === 100)) {
-        warnings.push(`saturated_baseline_metric:${baselineMetric}`);
+        notices.push(`saturated_baseline_metric:${baselineMetric}`);
       }
-      if (warnings.length > 0) {
+      if (notices.length > 0) {
         checks.push({
           name: 'diagnostics_and_guard_contract',
-          status: 'WARN',
-          detail: warnings.join('; '),
+          status: isExplore ? 'INFO' : 'WARN',
+          detail: notices.join('; '),
           has_guard_metrics: hasGuardMetrics,
           has_item_scores: hasItemScores,
           has_error_buckets: hasErrorBuckets,
@@ -754,8 +1190,11 @@ export function runEvalAudit(opts, deps) {
     }
   }
 
-  // Check 5: negative_sensitivity
+  // Check 5: negative_sensitivity (kept SKIP + exit 0 when omitted for CLI compat; blocks promotion in strict)
+  let check5Status = 'SKIP';
   if (!smokeCmd) {
+    check5Status = 'SKIP';
+    if (!isExplore) promotionBlockers.push('missing_smoke_cmd');
     checks.push({
       name: 'negative_sensitivity',
       status: 'SKIP',
@@ -763,6 +1202,7 @@ export function runEvalAudit(opts, deps) {
       recommendation: 'Pass --smoke-cmd running a known-bad baseline or broken mutant to verify the evaluator rejects regressions.',
     });
   } else if (!smokeSafetyOk) {
+    check5Status = 'FAIL';
     findings.push('smoke_cmd_unsafe');
     checks.push({
       name: 'negative_sensitivity',
@@ -776,6 +1216,7 @@ export function runEvalAudit(opts, deps) {
     const smokePost = normalizeStatusSnapshot(repoRoot, gitStatusPorcelain(repoRoot));
     const smokeDirty = diffStatusSnapshots(smokePre, smokePost, isTransientCachePath);
     if (smokeDirty.dirtyTracked.length > 0 || smokeDirty.dirtyUntracked.length > 0) {
+      check5Status = 'FAIL';
       findings.push('smoke_cmd_dirty_side_effect');
       checks.push({
         name: 'negative_sensitivity',
@@ -784,6 +1225,7 @@ export function runEvalAudit(opts, deps) {
         detail: 'smoke-cmd modified or created repository files; keep negative smoke checks side-effect free.',
       });
     } else if (sRes.timedOut) {
+      check5Status = 'FAIL';
       findings.push('smoke_cmd_timeout');
       checks.push({
         name: 'negative_sensitivity',
@@ -802,6 +1244,7 @@ export function runEvalAudit(opts, deps) {
         && baseMetric !== null && isStrictlyWorse(sp.metric, baseMetric, direction)
       );
       if (rejectedByExit || rejectedByGuard || rejectedByPassFlag || rejectedByMetric) {
+        check5Status = 'PASS';
         const trigger = rejectedByExit
           ? `exit=${sRes.status}`
           : (rejectedByGuard ? 'guard_passed=false' : (rejectedByPassFlag ? 'passed=false' : `metric=${sp.metric} worse than baseline=${baseMetric}`));
@@ -811,6 +1254,7 @@ export function runEvalAudit(opts, deps) {
           detail: `Negative smoke check detected degradation (${trigger}).`,
         });
       } else {
+        check5Status = 'FAIL';
         findings.push('insensitive_evaluator');
         checks.push({
           name: 'negative_sensitivity',
@@ -823,22 +1267,42 @@ export function runEvalAudit(opts, deps) {
     }
   }
 
-  // Check 6: split_leakage_and_power (privacy-safe: SHA-256 hashes and counts ONLY)
+  // Check 6: split_leakage_and_power (privacy-safe SHA-256 hashes + optional contract byte binding)
   const splitInputs = [
     ['dev', opts.devSplit],
     ['confirm', opts.confirmSplit],
     ['holdout', opts.holdoutSplit],
   ].filter(([, p]) => Boolean(p && String(p).trim()));
 
+  let check6Status = 'SKIP';
+  let check6Receipt = opts.reusedCheck6Receipt || null;
+  const auditedAt = new Date().toISOString();
+  const splitMode = outcomeContract ? (outcomeContract.split_mode === 'none' ? 'none' : 'splits') : (splitInputs.length > 0 ? 'splits' : 'none');
+
   if (splitInputs.length === 0) {
-    checks.push({
-      name: 'split_leakage_and_power',
-      status: 'SKIP',
-      detail: 'No --dev-split / --confirm-split / --holdout-split supplied.',
-    });
+    if (check6Receipt && ['PASS', 'WARN'].includes(check6Receipt.status) && check6Receipt.overlaps_zero === true) {
+      check6Status = check6Receipt.status;
+      checks.push({
+        name: 'split_leakage_and_power',
+        status: check6Status,
+        detail: opts.reusedReceiptLabel || 'Verified via reusable offline check6_receipt bound to contract_sha256.',
+        reused_receipt: true,
+      });
+    } else {
+      check6Status = 'SKIP';
+      if (!isExplore && outcomeContract && splitMode === 'splits') {
+        promotionBlockers.push('missing_check6_receipt');
+      }
+      checks.push({
+        name: 'split_leakage_and_power',
+        status: 'SKIP',
+        detail: 'No --dev-split / --confirm-split / --holdout-split supplied.',
+      });
+    }
   } else {
     const parsedSplits = [];
     const splitErrors = [];
+    const splitContentHashes = {};
     for (const [label, rawPath] of splitInputs) {
       const resolved = resolveInsideRepo(repoRoot, rawPath);
       if (!resolved.ok) {
@@ -865,6 +1329,17 @@ export function runEvalAudit(opts, deps) {
         continue;
       }
       try {
+        const contentSha = sha256FileChunked(resolved.absReal);
+        splitContentHashes[label] = contentSha;
+        if (outcomeContract?.split_hashes?.[label]) {
+          const expected = label === 'holdout'
+            ? outcomeContract.split_hashes[label].content_sha256_only
+            : outcomeContract.split_hashes[label].content_sha256;
+          if (expected && contentSha !== expected) {
+            splitErrors.push(`${label}:split_hash_mismatch`);
+            continue;
+          }
+        }
         const raw = fs.readFileSync(resolved.absReal, 'utf8');
         const hashes = parseSplitItemHashes(raw, resolved.absReal);
         parsedSplits.push({ label, count: hashes.size, hashes });
@@ -874,11 +1349,14 @@ export function runEvalAudit(opts, deps) {
     }
 
     if (splitErrors.length > 0) {
-      findings.push('split_load_failed');
+      check6Status = 'FAIL';
+      const hasHashMismatch = splitErrors.some((e) => e.endsWith(':split_hash_mismatch'));
+      const failCode = hasHashMismatch ? 'split_hash_mismatch' : 'split_load_failed';
+      findings.push(failCode);
       checks.push({
         name: 'split_leakage_and_power',
         status: 'FAIL',
-        reason: 'split_load_failed',
+        reason: failCode,
         detail: splitErrors.join('; '),
       });
     } else {
@@ -907,6 +1385,7 @@ export function runEvalAudit(opts, deps) {
         }
       }
       if (overlaps.length > 0) {
+        check6Status = 'FAIL';
         findings.push('split_data_leakage');
         checks.push({
           name: 'split_leakage_and_power',
@@ -918,9 +1397,17 @@ export function runEvalAudit(opts, deps) {
           recommendation: 'Deduplicate overlapping items across dev/confirm/holdout splits before running RSI.',
         });
       } else if (lowPower.length > 0) {
+        check6Status = isExplore ? 'INFO' : 'WARN';
+        check6Receipt = {
+          status: 'WARN',
+          overlaps_zero: true,
+          contract_sha256: contractSha256,
+          split_content_hashes: splitContentHashes,
+          audited_at: auditedAt,
+        };
         checks.push({
           name: 'split_leakage_and_power',
-          status: 'WARN',
+          status: check6Status,
           reason: 'low_statistical_power',
           detail: `No split overlap detected, but split size < ${EVAL_AUDIT_MIN_SPLIT_POWER}: ${lowPower.join(', ')}.`,
           split_counts: counts,
@@ -928,6 +1415,14 @@ export function runEvalAudit(opts, deps) {
           recommendation: `Expand small splits to >= ${EVAL_AUDIT_MIN_SPLIT_POWER} items for reliable paired comparisons.`,
         });
       } else {
+        check6Status = 'PASS';
+        check6Receipt = {
+          status: 'PASS',
+          overlaps_zero: true,
+          contract_sha256: contractSha256,
+          split_content_hashes: splitContentHashes,
+          audited_at: auditedAt,
+        };
         checks.push({
           name: 'split_leakage_and_power',
           status: 'PASS',
@@ -943,10 +1438,25 @@ export function runEvalAudit(opts, deps) {
   const hasWarn = checks.some((c) => c.status === 'WARN');
   const verdict = hasFail ? 'FAIL' : (hasWarn ? 'WARN' : 'PASS');
   const readyForRsi = verdict !== 'FAIL';
-  const auditedAt = new Date().toISOString();
+  const splitSatisfied = splitMode !== 'splits' || !outcomeContract || check6Status === 'PASS' || check6Status === 'WARN';
+  const uniqueBlockers = Array.from(new Set(promotionBlockers));
+  if (isExplore) uniqueBlockers.push('explore_profile');
+  const promotionEligible = !isExplore
+    && verdict !== 'FAIL'
+    && check5Status === 'PASS'
+    && splitSatisfied
+    && !inlineEvaluator
+    && !architectureCoupled;
 
   const summary = {
+    profile,
     verdict,
+    promotion_eligible: promotionEligible,
+    ...(uniqueBlockers.length > 0 ? { promotion_blockers: uniqueBlockers } : {}),
+    inline_evaluator: inlineEvaluator,
+    architecture_coupled: architectureCoupled,
+    contract_sha256: contractSha256,
+    command_hashes: commandHashes,
     audited_at: auditedAt,
     baseline_metric: verifyMetrics.length > 0 ? verifyMetrics[0] : null,
     deterministic,
@@ -960,8 +1470,17 @@ export function runEvalAudit(opts, deps) {
 
   const payload = {
     ok: readyForRsi,
+    profile,
     verdict,
     ready_for_rsi: readyForRsi,
+    promotion_eligible: promotionEligible,
+    promotion_blockers: uniqueBlockers,
+    inline_evaluator: inlineEvaluator,
+    architecture_coupled: architectureCoupled,
+    contract_sha256: contractSha256,
+    command_hashes: commandHashes,
+    evaluator_script_hashes: evaluatorScriptHashes,
+    check6_receipt: check6Receipt,
     audited_at: auditedAt,
     metric,
     direction,
@@ -975,6 +1494,14 @@ export function runEvalAudit(opts, deps) {
     summary,
     checks,
   };
+
+  if (runDirAbs && opts.persist !== false) {
+    persistEvalAuditRecord(runDirAbs, payload, {
+      rubricEpoch: opts.rubricEpoch ?? 1,
+      alreadyLocked: Boolean(opts.evalAuditAlreadyLocked),
+    });
+    payload.eval_audit_path = toPosix(path.relative(repoRoot, evalAuditPathForRun(runDirAbs)));
+  }
 
   if (validatedOut) {
     writeJsonAtomic(validatedOut.absPath, payload);

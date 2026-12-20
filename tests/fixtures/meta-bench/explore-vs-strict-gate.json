@@ -1,0 +1,12 @@
+{
+  "name": "explore-vs-strict-gate",
+  "description": "Verifies explore/strict eval-audit tiering, inline evaluator prohibition, whitelisted outcome-contract.json decoupling, G2 strict gate, and strict boolean parsing.",
+  "expected": {
+    "explore_allows_noisy_non_promotable": true,
+    "strict_blocks_noisy": true,
+    "inline_blocks_promotion": true,
+    "amend_tools_preserves_contract_sha": true,
+    "g2_blocks_without_strict": true,
+    "strict_bool_rejects_bogus": true
+  }
+}

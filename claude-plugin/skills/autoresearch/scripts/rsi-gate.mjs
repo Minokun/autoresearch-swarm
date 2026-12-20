@@ -7,6 +7,7 @@
 //
 // Usage:
 //   rsi-gate.mjs eval-audit --metric <name> --verify <cmd> [options]
+//   rsi-gate.mjs contract <init|status|amend|amend-tools|close> --run-dir <dir> [options]
 //   rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]
 //   rsi-gate.mjs check-scope --manifest <path>
 //   rsi-gate.mjs rollback --manifest <path>
@@ -42,10 +43,15 @@ import {
   realpathSafe,
   toPosix,
   sha256File,
+  sha256FileChunked,
   sha256NullableFile,
   sha256Buffer,
+  canonicalJson,
   manifestLockPathForRun,
   repairLockPathForRun,
+  contractLockPathForRun,
+  evalAuditLockPathForRun,
+  stageLedgerLockPathForRun,
   isPidAliveSameHost,
   sleepSyncMs,
   writeFileAtomic,
@@ -116,10 +122,40 @@ import {
   buildParetoDigest,
 } from './rsi-lib/pareto.mjs';
 import {
+  EVAL_AUDIT_FILE,
   EVAL_AUDIT_DEFAULT_REPEATS,
   EVAL_AUDIT_MAX_REPEATS,
+  computeCommandHashes,
+  evalAuditPathForRun,
+  loadEvalAuditDoc,
+  parseSplitItemHashes,
+  persistEvalAuditRecord,
   runEvalAudit,
+  verifyReusableCheck6Receipt,
 } from './rsi-lib/eval-audit.mjs';
+import {
+  amendContract,
+  amendContractTools,
+  checkManifestMatchesContract,
+  closeContract,
+  computeContractSha256,
+  contractPathForRun,
+  initContract,
+  loadContract,
+  resolveRunDirInsideAutoresearch,
+} from './rsi-lib/contract.mjs';
+import {
+  loadStageLedger as loadStageLedgerLib,
+  saveStageLedgerAtomic,
+  holdoutLedgerPathForRoot,
+  deriveHoldoutId,
+  loadHoldoutLedger as loadHoldoutLedgerLib,
+  saveHoldoutLedgerAtomic,
+  getHoldoutEntry as getHoldoutEntryLib,
+  recordHoldoutOpen as recordHoldoutOpenLib,
+  parseStageDatasetHashes as parseStageDatasetHashesLib,
+  parseStageDumbBaseline as parseStageDumbBaselineLib,
+} from './rsi-lib/stage-holdout.mjs';
 
 function die(msg, code = 2) {
   console.error(`rsi-gate error: ${msg}`);
@@ -2252,6 +2288,7 @@ const DEFAULT_BOOLEAN_FLAGS = new Set([
   'include-stone-digest',
   'bootstrap-ci',
   'eval-audit',
+  'ack-eval-audit-bypass',
   'summary',
   'pretty',
   'help',
@@ -2284,6 +2321,10 @@ const SUBCOMMAND_HELP = {
     '  --objective <mode>           scalar (default) | pareto',
     '  --pareto-metric <spec>       Additional objective <name>:<dir> for pareto mode',
     '  --smoke-cmd <cmd>            Negative-sensitivity check (expected to fail or worsen metric)',
+    '  --profile <strict|explore>   Audit profile (default: strict; explore is G0-only and non-promotable)',
+    '  --legacy-scope <glob>        Replaced architecture globs to check for 1-hop static coupling',
+    '  --outcome-contract <path>    Path to outcome-contract.json to bind split/contract hashes',
+    '  --run-dir <dir>              Strict subdir of autoresearch/ to persist eval-audit.json (locked after init)',
     '  --repeats <N>                Verify repeat count for determinism/noise check (default: 2, max: 5)',
     '  --dev-split <path>           Dev split file inside repo (hashed locally, counts only)',
     '  --confirm-split <path>       Confirm split file inside repo (hashed locally, counts only)',
@@ -2292,6 +2333,18 @@ const SUBCOMMAND_HELP = {
     '  --timeout <sec>              Per-command timeout in seconds (default: 60, max: 300)',
     '  --repo-root <dir>            Repository directory override (default: cwd git toplevel)',
     '  --out <path>                 Write full JSON report atomically inside repo',
+  ],
+  contract: [
+    'Usage: rsi-gate.mjs contract <init|status|amend|amend-tools|close> --run-dir <dir> [options]',
+    '',
+    'Manages outcome-contract.json with whitelisted contract_sha256 (excludes allowed_external_tools).',
+    '',
+    'Subcommands:',
+    '  init        --run-dir <dir> --metric <name> [--direction <dir>] [--guard-metric <rules>] [--holdout <patterns>] [--dev-split <p>] [--confirm-split <p>] [--holdout-split <p>] [--split-mode splits|none] [--min-effect <num>] [--timeout <sec>] [--dumb-baseline <val>] [--input-manifest-sha <sha>] [--allow-external-tool <tool>]',
+    '  status      --run-dir <dir>',
+    '  amend       --run-dir <dir> --reason <text> [same contract options; blocked if manifest has baseline/incumbent]',
+    '  amend-tools --run-dir <dir> [--allow-external-tool <tool>] [--reason <text>]',
+    '  close       --run-dir <dir> [--reason <text>]',
   ],
   init: [
     'Usage: rsi-gate.mjs init --run-dir <dir> --goal <text> --scope <glob> --metric <name> --verify <cmd> [options]',
@@ -2331,7 +2384,12 @@ const SUBCOMMAND_HELP = {
     '  --serial-reason <text>       Required when --execution-mode auto-serial; reason for serial downgrade',
     '  --smoke-cmd <cmd>            Clean pre-init verifier sensitivity smoke check command',
   '  --eval-audit                 Run pre-init evaluator audit gate and abort before creating artifacts on FAIL',
+  '  --eval-audit-profile <p>     strict (default) | explore when --eval-audit is enabled',
   '  --eval-audit-repeats <N>     Verify repeat count when --eval-audit is enabled (default: 2, max: 5)',
+  '  --dev-split <path>           Dev split path for init --eval-audit / check6_receipt verification',
+  '  --confirm-split <path>       Confirm split path for init --eval-audit / check6_receipt verification',
+  '  --legacy-scope <glob>        Replaced architecture globs for coupling check (repeatable)',
+  '  --outcome-contract <path>    Outcome contract JSON path to verify/bind on init',
     '  --bootstrap-ci               Enable Stage 1.5 clustered paired bootstrap check before Confirm',
     '  --bootstrap-alpha <num>      Significance level for clustered bootstrap CI (default: 0.05)',
     '  --soft-hurt-mode <mode>      off | observe (default) | enforce (init-pinned Soft-HURT gate)',
@@ -2500,6 +2558,7 @@ const SUBCOMMAND_HELP = {
     '  --holdout-id <id>            Logical holdout split ID for project-level consumption tracking',
     '  --skip-holdout               Close run without running manifest.holdout_cmd',
     '  --ack-degraded-holdout       Explicitly acknowledge statistical degradation when re-opening a previously consumed holdout split',
+  '  --ack-eval-audit-bypass      Explicitly bypass eval-audit block for holdout/closeout (permanently non-promotable)',
     '  --skip-baseline-holdout      Run holdout on incumbent only without baseline comparison',
     '  --publish-sim                Publish SIM to autoresearch/sim/<module>.json if Critic & holdout pass',
     '  --sync-to <dir>              Target repo root to copy run ledger artifacts into',
@@ -2518,6 +2577,7 @@ function printHelp(subcmd) {
     '',
     'Subcommands:',
     '  eval-audit      Audit evaluator safety, read-only, noise, diagnostics, sensitivity, and split leakage',
+    '  contract        Manage black-box outcome-contract.json: init | status | amend | amend-tools | close',
     '  init            Initialize rsi-manifest.json, initial-untracked.json, sim-memory.json, .ar-active',
     '  check-scope     Verify scope whitelist and protected_hashes integrity',
     '  rollback        Revert modified tracked files & newly created untracked files',
@@ -2544,6 +2604,13 @@ function printHelp(subcmd) {
   ].join('\n'));
 }
 
+function parseStrictBoolToken(key, rawVal) {
+  const norm = String(rawVal ?? '').trim().toLowerCase();
+  if (norm === 'true' || norm === '1') return true;
+  if (norm === 'false' || norm === '0') return false;
+  die(`Invalid boolean value for --${key}: ${rawVal} (expected true|false|1|0)`, 64);
+}
+
 function parseCliFlags(argv, options = {}) {
   const cfg = Array.isArray(options) ? { repeatableKeys: options } : (options || {});
   const rep = new Set(cfg.repeatableKeys || []);
@@ -2568,6 +2635,9 @@ function parseCliFlags(argv, options = {}) {
     if (eq !== -1) {
       key = tok.slice(2, eq);
       val = tok.slice(eq + 1);
+      if (booleanKeys.has(key)) {
+        val = parseStrictBoolToken(key, val);
+      }
     } else {
       key = tok.slice(2);
       if (booleanKeys.has(key)) {
@@ -4456,7 +4526,7 @@ function performRollback(manifest, opts = {}) {
 function cmdInit(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'init',
-    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds', 'pareto-metric'],
+    repeatableKeys: ['scope', 'guard-metric', 'protect', 'holdout', 'confirm-seeds', 'pareto-metric', 'legacy-scope'],
     allowedKeys: [
       'run-dir', 'goal', 'module', 'tier', 'scope', 'metric', 'direction',
       'objective', 'pareto-metric',
@@ -4465,7 +4535,8 @@ function cmdInit(argv) {
       'policy', 'carry-sim', 'timeout', 'confirm-timeout', 'iterations', 'allow-dirty',
       'no-fork', 'fork-after', 'early-stop-after', 'post-fork-stop-after', 'max-fork-rounds',
       'execution-mode', 'serial-reason', 'bootstrap-ci', 'bootstrap-alpha', 'smoke-cmd',
-      'eval-audit', 'eval-audit-repeats',
+      'eval-audit', 'eval-audit-profile', 'eval-audit-repeats',
+      'dev-split', 'confirm-split', 'legacy-scope', 'outcome-contract',
       'soft-hurt-mode', 'soft-hurt-max-count', 'soft-hurt-margin', 'soft-hurt-noise-floor',
       'soft-hurt-repair-max', 'soft-hurt-scale',
     ],
@@ -4620,7 +4691,13 @@ function cmdInit(argv) {
   const branch = brRes.status === 0 ? brRes.stdout.trim() : 'HEAD';
 
   const evalAuditEnabled = Boolean(flags['eval-audit']);
-  let evalAuditRepeats = EVAL_AUDIT_DEFAULT_REPEATS;
+  const evalAuditProfile = flags['eval-audit-profile'] !== undefined
+    ? String(flags['eval-audit-profile']).trim().toLowerCase()
+    : 'strict';
+  if (!['strict', 'explore'].includes(evalAuditProfile)) {
+    die(`Invalid --eval-audit-profile: ${flags['eval-audit-profile']} (must be strict or explore)`, 64);
+  }
+  let evalAuditRepeats = evalAuditProfile === 'explore' ? 1 : EVAL_AUDIT_DEFAULT_REPEATS;
   if (flags['eval-audit-repeats'] !== undefined) {
     const rawR = Number(flags['eval-audit-repeats']);
     if (!Number.isInteger(rawR) || rawR < 1 || rawR > EVAL_AUDIT_MAX_REPEATS) {
@@ -4630,25 +4707,141 @@ function cmdInit(argv) {
   }
 
   let evalAuditSummary = null;
+  let evalAuditPayload = null;
+  let evalAuditConfig = null;
+  let evalAuditTimeoutWarning = null;
   const guardMetricRules = splitListValues(flags['guard-metric'], ';');
   const holdoutPatterns = splitListValues(flags.holdout, ',');
+  const legacyScope = splitListValues(flags['legacy-scope'], ',');
+  const initRunDirCandidate = realpathSafe(path.resolve(cwd, flags['run-dir']));
+  const initContractPath = flags['outcome-contract']
+    ? (path.isAbsolute(String(flags['outcome-contract'])) ? String(flags['outcome-contract']) : path.resolve(repoRoot, String(flags['outcome-contract'])))
+    : (fs.existsSync(contractPathForRun(initRunDirCandidate)) ? contractPathForRun(initRunDirCandidate) : null);
+  const manifestTimeoutSec = Number(flags.timeout ?? 300);
+
   if (evalAuditEnabled) {
+    const auditedTimeoutSec = Math.min(300, Math.max(1, Number(flags.timeout ?? 60)));
+    evalAuditConfig = {
+      profile: evalAuditProfile,
+      repeats: evalAuditRepeats,
+      timeout_sec: auditedTimeoutSec,
+      legacy_scope: legacyScope,
+      outcome_contract_path: initContractPath ? toPosix(path.relative(repoRoot, initContractPath)) : null,
+      dev_split: flags['dev-split'] ? String(flags['dev-split']) : null,
+      confirm_split: flags['confirm-split'] ? String(flags['confirm-split']) : null,
+    };
+    let reusedCheck6Receipt = null;
+    if (initContractPath && !flags['dev-split'] && !flags['confirm-split']) {
+      const cLoaded = loadContract(initContractPath);
+      const eaDoc = loadEvalAuditDoc(initRunDirCandidate);
+      if (cLoaded.exists && !cLoaded.corrupt && eaDoc) {
+        const initCmds = [
+          ['verify', flags.verify],
+          ['confirm', flags.confirm || null],
+          ['guard', flags.guard || null],
+          ['smoke-cmd', smokeCmd],
+        ].filter(([, v]) => Boolean(v));
+        const initCmdHashes = computeCommandHashes({
+          verify: flags.verify,
+          confirm: flags.confirm || null,
+          guard: flags.guard || null,
+          smoke: smokeCmd,
+        });
+        const repoRefs = new Set();
+        const extRefs = new Set();
+        for (const [, cmdVal] of initCmds) {
+          const r = extractCommandFileRefs(cmdVal, repoRoot);
+          for (const rf of r.repoFiles) repoRefs.add(toPosix(rf));
+          for (const ef of r.externalFiles) extRefs.add(toPosix(ef));
+        }
+        const scriptHashes = { repoFiles: {}, externalFiles: {} };
+        for (const rel of Array.from(repoRefs).sort()) {
+          const h = sha256FileChunked(path.resolve(repoRoot, rel));
+          if (h) scriptHashes.repoFiles[rel] = h;
+        }
+        for (const ep of Array.from(extRefs).sort()) {
+          const h = sha256FileChunked(ep);
+          if (h) scriptHashes.externalFiles[ep] = h;
+        }
+        const vr = verifyReusableCheck6Receipt({
+          repoRoot,
+          evalAuditDoc: eaDoc,
+          contract: cLoaded.contract,
+          commandHashes: initCmdHashes,
+          evaluatorScriptHashes: scriptHashes,
+          devSplitPath: evalAuditConfig.dev_split,
+          confirmSplitPath: evalAuditConfig.confirm_split,
+        });
+        if (vr.ok) reusedCheck6Receipt = vr.receipt;
+      }
+    } else if (initContractPath && (flags['dev-split'] || flags['confirm-split'])) {
+      const cLoaded = loadContract(initContractPath);
+      const eaDoc = loadEvalAuditDoc(initRunDirCandidate);
+      if (cLoaded.exists && !cLoaded.corrupt && eaDoc && cLoaded.contract?.split_hashes?.holdout) {
+        const initCmds = [
+          ['verify', flags.verify],
+          ['confirm', flags.confirm || null],
+          ['guard', flags.guard || null],
+          ['smoke-cmd', smokeCmd],
+        ].filter(([, v]) => Boolean(v));
+        const initCmdHashes = computeCommandHashes({
+          verify: flags.verify,
+          confirm: flags.confirm || null,
+          guard: flags.guard || null,
+          smoke: smokeCmd,
+        });
+        const repoRefs = new Set();
+        const extRefs = new Set();
+        for (const [, cmdVal] of initCmds) {
+          const r = extractCommandFileRefs(cmdVal, repoRoot);
+          for (const rf of r.repoFiles) repoRefs.add(toPosix(rf));
+          for (const ef of r.externalFiles) extRefs.add(toPosix(ef));
+        }
+        const scriptHashes = { repoFiles: {}, externalFiles: {} };
+        for (const rel of Array.from(repoRefs).sort()) {
+          const h = sha256FileChunked(path.resolve(repoRoot, rel));
+          if (h) scriptHashes.repoFiles[rel] = h;
+        }
+        for (const ep of Array.from(extRefs).sort()) {
+          const h = sha256FileChunked(ep);
+          if (h) scriptHashes.externalFiles[ep] = h;
+        }
+        const vr = verifyReusableCheck6Receipt({
+          repoRoot,
+          evalAuditDoc: eaDoc,
+          contract: cLoaded.contract,
+          commandHashes: initCmdHashes,
+          evaluatorScriptHashes: scriptHashes,
+          devSplitPath: evalAuditConfig.dev_split,
+          confirmSplitPath: evalAuditConfig.confirm_split,
+        });
+        if (vr.ok) reusedCheck6Receipt = vr.receipt;
+      }
+    }
     const auditRes = runEvalAudit(
       {
         repoRoot,
+        profile: evalAuditProfile,
         verifyCmd: flags.verify,
         confirmCmd: flags.confirm || null,
         guardCmd: flags.guard || null,
         guardMetricRules,
         scope,
+        legacyScope,
+        outcomeContractPath: initContractPath,
         metric: flags.metric,
         direction,
         objectiveMode,
         paretoObjectives,
         smokeCmd,
         repeats: evalAuditRepeats,
+        devSplit: reusedCheck6Receipt ? null : (flags['dev-split'] || null),
+        confirmSplit: reusedCheck6Receipt ? null : (flags['confirm-split'] || null),
+        reusedCheck6Receipt,
         holdoutPatterns,
-        timeoutSec: Math.min(300, Math.max(1, Number(flags.timeout ?? 60))),
+        timeoutSec: auditedTimeoutSec,
+        inProcess: true,
+        persist: false,
       },
       {
         screenCommandJs,
@@ -4670,7 +4863,11 @@ function cmdInit(argv) {
       });
       process.exit(3);
     }
+    evalAuditPayload = auditRes.payload;
     evalAuditSummary = auditRes.payload.summary;
+    if (manifestTimeoutSec > auditedTimeoutSec) {
+      evalAuditTimeoutWarning = `manifest.timeout_sec (${manifestTimeoutSec}s) exceeds eval-audit timeout (${auditedTimeoutSec}s); consider aligning --timeout.`;
+    }
   }
 
   let verifierSmoke = null;
@@ -4741,6 +4938,7 @@ function cmdInit(argv) {
     ['verify', flags.verify],
     ['confirm', flags.confirm],
     ['guard', flags.guard],
+    ['smoke-cmd', smokeCmd],
     ['holdout-cmd', holdoutCmd],
   ]) {
     if (cmdVal) {
@@ -4830,6 +5028,7 @@ function cmdInit(argv) {
     confirm_cmd: flags.confirm || null,
     confirm_seeds: confirmSeeds,
     guard_cmd: flags.guard || null,
+    smoke_cmd: smokeCmd || null,
     guard_metric_rules: guardMetricRules,
     bootstrap_ci: bootstrapCi,
     bootstrap_alpha: bootstrapAlpha,
@@ -4852,6 +5051,7 @@ function cmdInit(argv) {
     },
     ...(verifierSmoke ? { verifier_smoke: verifierSmoke } : {}),
     ...(evalAuditSummary ? { eval_audit_summary: evalAuditSummary } : {}),
+    ...(evalAuditConfig ? { eval_audit_config: evalAuditConfig } : {}),
     protected_hashes: protectedHashes,
     external_tool_hashes: externalToolHashes,
     holdout_patterns: holdoutPatterns,
@@ -4931,6 +5131,9 @@ function cmdInit(argv) {
   const resultsTsv = path.join(absRunDir, 'rsi-results.tsv');
 
   fs.writeFileSync(initialUntrackedPath, JSON.stringify(initialUntracked) + '\n', 'utf8');
+  if (evalAuditPayload) {
+    persistEvalAuditRecord(absRunDir, evalAuditPayload, { rubricEpoch: 1 });
+  }
   saveManifest(manifestPath, manifest);
   saveSim(simPath, sim);
   fs.writeFileSync(activePath, new Date().toISOString() + '\n', 'utf8');
@@ -4961,6 +5164,7 @@ function cmdInit(argv) {
     external_tool_count: Object.keys(externalToolHashes).length,
     external_tool_hashes: externalToolHashes,
     ...(evalAuditSummary ? { eval_audit_summary: evalAuditSummary } : {}),
+    ...(evalAuditTimeoutWarning ? { eval_audit_timeout_warning: evalAuditTimeoutWarning } : {}),
     ...(originRepoRoot ? { origin_repo_root: originRepoRoot } : {}),
   });
 }
@@ -7526,7 +7730,65 @@ function consolidateSimData(sim, maxAttempts = 6) {
   };
 }
 
+function getEvalAuditBlockReason(manifest) {
+  const runDirAbs = path.resolve(manifest.repo_root, manifest.run_dir);
+  const eaPath = evalAuditPathForRun(runDirAbs);
+  const cPath = contractPathForRun(runDirAbs);
+  const hasEaMarker = Boolean(manifest.eval_audit_summary || fs.existsSync(eaPath) || fs.existsSync(cPath));
+  if (!hasEaMarker) return null;
+  if (manifest.eval_audit_bypassed === true) return 'eval-audit-bypassed';
+  const eaDoc = loadEvalAuditDoc(runDirAbs);
+  const strictRec = eaDoc?.by_profile?.strict || null;
+  const summary = manifest.eval_audit_summary || strictRec?.summary || null;
+  if (!strictRec && !summary) {
+    if (eaDoc?.by_profile?.explore) return 'eval-audit-explore-only';
+    return 'eval-audit-missing';
+  }
+  if ((summary?.profile || strictRec?.profile) === 'explore') return 'eval-audit-explore-only';
+  if (summary?.inline_evaluator === true || strictRec?.inline_evaluator === true) return 'eval-audit-inline-evaluator';
+  if (summary?.promotion_eligible !== true || (strictRec && strictRec.promotion_eligible !== true)) return 'eval-audit-not-eligible';
+  const curCmdHashes = computeCommandHashes({
+    verify: manifest.verify_cmd,
+    confirm: manifest.confirm_cmd,
+    guard: manifest.guard_cmd,
+    smoke: manifest.smoke_cmd,
+  });
+  const refCmdHashes = strictRec?.command_hashes || summary?.command_hashes || null;
+  if (refCmdHashes) {
+    for (const [k, v] of Object.entries(curCmdHashes)) {
+      if (refCmdHashes[k] !== v) return 'eval-audit-cmd-mismatch';
+    }
+    for (const [k, v] of Object.entries(refCmdHashes)) {
+      if (curCmdHashes[k] !== v) return 'eval-audit-cmd-mismatch';
+    }
+  }
+  if (strictRec?.evaluator_script_hashes) {
+    const repoFiles = strictRec.evaluator_script_hashes.repoFiles || {};
+    for (const [rel, expectedSha] of Object.entries(repoFiles)) {
+      const actualSha = sha256FileChunked(path.resolve(manifest.repo_root, rel));
+      if (!actualSha || actualSha !== expectedSha) return 'eval-audit-evaluator-modified';
+    }
+    const extFiles = strictRec.evaluator_script_hashes.externalFiles || {};
+    for (const [absP, expectedSha] of Object.entries(extFiles)) {
+      const actualSha = sha256FileChunked(absP);
+      if (!actualSha || actualSha !== expectedSha) return 'eval-audit-evaluator-modified';
+    }
+  }
+  if (fs.existsSync(cPath)) {
+    const cLoaded = loadContract(cPath);
+    if (!cLoaded.exists || cLoaded.corrupt) return 'eval-audit-contract-mismatch';
+    const liveContractSha = cLoaded.contract.contract_sha256 || computeContractSha256(cLoaded.contract);
+    const auditedContractSha = strictRec?.contract_sha256 || summary?.contract_sha256 || null;
+    if (auditedContractSha && liveContractSha !== auditedContractSha) return 'eval-audit-contract-mismatch';
+    const matchRes = checkManifestMatchesContract(manifest, cLoaded.contract);
+    if (!matchRes.ok) return 'eval-audit-contract-mismatch';
+  }
+  return null;
+}
+
 function getSimPublishBlockReason(manifest, critic) {
+  const eaBlock = getEvalAuditBlockReason(manifest);
+  if (eaBlock) return eaBlock;
   if (critic && critic._corrupt === true) {
     return 'corrupt-critic-report';
   }
@@ -7547,8 +7809,9 @@ function publishSimForManifest(manifest, opts = {}) {
   const autoConsolidate = Boolean(opts.autoConsolidate);
   const critic = readCriticReport(manifest);
   const blockReason = getSimPublishBlockReason(manifest, critic);
+  const nonOverridable = Boolean(blockReason && blockReason.startsWith('eval-audit-'));
 
-  if (blockReason && !force) {
+  if (blockReason && (!force || nonOverridable)) {
     const messages = {
       'corrupt-critic-report': 'Refusing to publish SIM because critic-report.json is corrupt or unreadable (pass --force to override).',
       'critic-reject-cheat': 'Refusing to publish SIM because Critic verdict is REJECT_CHEAT (pass --force to override).',
@@ -7558,7 +7821,9 @@ function publishSimForManifest(manifest, opts = {}) {
     return {
       ok: false,
       reason: blockReason,
-      error: messages[blockReason] || `Refusing to publish SIM (${blockReason}; pass --force to override).`,
+      error: nonOverridable
+        ? `Refusing to publish SIM (${blockReason}; cannot be overridden with --force).`
+        : (messages[blockReason] || `Refusing to publish SIM (${blockReason}; pass --force to override).`),
     };
   }
 
@@ -8426,40 +8691,11 @@ function resolveStageRunDir(flags) {
 }
 
 function loadStageLedger(ledgerPath, runDirLabel) {
-  if (!fs.existsSync(ledgerPath)) {
-    return {
-      exists: false,
-      ledger: {
-        schema_version: 1,
-        run_dir: runDirLabel,
-        stages: [],
-      },
-    };
-  }
-  let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    return loadStageLedgerLib(ledgerPath, runDirLabel);
   } catch (err) {
-    die(`Failed to parse stage-ledger.json (${ledgerPath}): ${err.message}`);
+    die(err.message);
   }
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.stages)) {
-    die(`Invalid stage-ledger.json schema in ${ledgerPath}`);
-  }
-  return {
-    exists: true,
-    ledger: {
-      schema_version: parsed.schema_version ?? 1,
-      run_dir: parsed.run_dir || runDirLabel,
-      stages: parsed.stages,
-    },
-  };
-}
-
-function saveStageLedgerAtomic(ledgerPath, ledger) {
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  const tmpPath = `${ledgerPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, ledgerPath);
 }
 
 function resolveProjectRootForHoldout(explicitRepoRoot) {
@@ -8474,117 +8710,28 @@ function resolveProjectRootForHoldout(explicitRepoRoot) {
   return origin || base;
 }
 
-function holdoutLedgerPathForRoot(projectRoot) {
-  return path.join(projectRoot, 'autoresearch', 'holdout-ledger.json');
-}
-
-function deriveHoldoutId(manifest, holdoutCmd, explicitId) {
-  if (explicitId && String(explicitId).trim()) {
-    return String(explicitId).trim();
-  }
-  if (manifest?.holdout_id && String(manifest.holdout_id).trim()) {
-    return String(manifest.holdout_id).trim();
-  }
-  if (Array.isArray(manifest?.holdout_patterns) && manifest.holdout_patterns.length > 0) {
-    const norm = Array.from(new Set(manifest.holdout_patterns.map(toPosix).filter(Boolean))).sort();
-    if (norm.length > 0) return norm.join(',');
-  }
-  if (holdoutCmd && String(holdoutCmd).trim()) {
-    const hash = crypto.createHash('sha256').update(String(holdoutCmd).trim()).digest('hex').slice(0, 12);
-    return `cmd:${hash}`;
-  }
-  return 'default_holdout';
-}
-
 function loadHoldoutLedger(ledgerPath) {
-  if (!fs.existsSync(ledgerPath)) {
-    return {
-      exists: false,
-      ledger: {
-        schema_version: 1,
-        holdouts: {},
-      },
-    };
-  }
-  let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    return loadHoldoutLedgerLib(ledgerPath);
   } catch (err) {
-    die(`Failed to parse holdout-ledger.json (${ledgerPath}): ${err.message}`);
+    die(err.message);
   }
-  if (!parsed || typeof parsed !== 'object' || typeof parsed.holdouts !== 'object' || Array.isArray(parsed.holdouts)) {
-    die(`Invalid holdout-ledger.json schema in ${ledgerPath}`);
-  }
-  return {
-    exists: true,
-    ledger: {
-      schema_version: parsed.schema_version ?? 1,
-      holdouts: parsed.holdouts,
-    },
-  };
-}
-
-function saveHoldoutLedgerAtomic(ledgerPath, ledger) {
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  const tmpPath = `${ledgerPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, ledgerPath);
 }
 
 function getHoldoutEntry(projectRoot, holdoutId) {
-  const ledgerPath = holdoutLedgerPathForRoot(projectRoot);
-  const { ledger } = loadHoldoutLedger(ledgerPath);
-  const entry = ledger.holdouts[holdoutId] || null;
-  return { ledgerPath, entry };
+  try {
+    return getHoldoutEntryLib(projectRoot, holdoutId);
+  } catch (err) {
+    die(err.message);
+  }
 }
 
 function recordHoldoutOpen(projectRoot, opts) {
-  const ledgerPath = holdoutLedgerPathForRoot(projectRoot);
-  const { ledger } = loadHoldoutLedger(ledgerPath);
-  const holdoutId = String(opts.holdoutId || 'default_holdout').trim();
-  const prev = ledger.holdouts[holdoutId] && typeof ledger.holdouts[holdoutId] === 'object'
-    ? ledger.holdouts[holdoutId]
-    : { holdout_id: holdoutId, opens_count: 0, degraded: false, history: [] };
-  const history = Array.isArray(prev.history) ? [...prev.history] : [];
-  const openedAt = new Date().toISOString();
-  history.push({
-    opened_at: openedAt,
-    run_dir: opts.runDir ? toPosix(opts.runDir) : null,
-    source: opts.source || 'manual',
-    ...(opts.command ? { command: String(opts.command).trim() } : {}),
-    ...(typeof opts.metric === 'number' && Number.isFinite(opts.metric) ? { metric: opts.metric } : {}),
-    ...(typeof opts.ok === 'boolean' ? { ok: opts.ok } : {}),
-    ...(opts.notes ? { notes: String(opts.notes).trim() } : {}),
-  });
-  const opensCount = history.length;
-  const degraded = opensCount >= 2;
-  const sealStatus = degraded ? 'DEGRADED_REUSED' : 'SINGLE_SHOT_SEALED';
-  const entry = {
-    holdout_id: holdoutId,
-    opens_count: opensCount,
-    degraded,
-    seal_status: sealStatus,
-    last_opened_at: openedAt,
-    history,
-  };
-  ledger.holdouts[holdoutId] = entry;
-  saveHoldoutLedgerAtomic(ledgerPath, ledger);
-  const priorRuns = history
-    .map((h) => h.run_dir || h.opened_at)
-    .filter(Boolean)
-    .join(', ');
-  const warning = degraded
-    ? `Adaptive holdout reuse detected: '${holdoutId}' has now been opened ${opensCount} times across runs (${priorRuns}). Statistical validity is degraded to validation-set level; rotate to a fresh untouched split before treating as a sealed holdout.`
-    : null;
-  return {
-    ledger_path: ledgerPath,
-    holdout_id: holdoutId,
-    opens_count: opensCount,
-    degraded,
-    seal_status: sealStatus,
-    warning,
-    entry,
-  };
+  try {
+    return recordHoldoutOpenLib(projectRoot, opts);
+  } catch (err) {
+    die(err.message);
+  }
 }
 
 function cmdHoldout(argv) {
@@ -8744,31 +8891,19 @@ function cmdHoldout(argv) {
 }
 
 function parseStageDatasetHashes(raw) {
-  if (raw === undefined) return null;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return JSON.parse(trimmed);
-    } catch (err) {
-      die(`Invalid --dataset-hashes JSON: ${err.message}`);
-    }
+  try {
+    return parseStageDatasetHashesLib(raw, splitListValues);
+  } catch (err) {
+    die(err.message);
   }
-  return splitListValues([trimmed], ',');
 }
 
 function parseStageDumbBaseline(raw) {
-  if (raw === undefined) return null;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return JSON.parse(trimmed);
-    } catch (err) {
-      die(`Invalid --dumb-baseline JSON: ${err.message}`);
-    }
+  try {
+    return parseStageDumbBaselineLib(raw);
+  } catch (err) {
+    die(err.message);
   }
-  return trimmed;
 }
 
 function cmdStage(argv) {
@@ -8820,47 +8955,51 @@ function cmdStage(argv) {
     const stageId = String(flags['stage-id']).trim();
     if (!stageId) die('--stage-id must not be empty');
 
-    const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
-    if (ledger.stages.some((s) => s && s.stage_id === stageId)) {
-      die(`Stage '${stageId}' is already registered in ${ledgerPath}; refusing overwrite`, 1);
-    }
-
-    let minPracticalEffect = null;
-    if (flags['min-effect'] !== undefined) {
-      const rawMin = String(flags['min-effect']).trim();
-      if (rawMin) {
-        const parsedNum = Number(rawMin);
-        minPracticalEffect = Number.isFinite(parsedNum) ? parsedNum : rawMin;
+    const out = withFileLock(stageLedgerLockPathForRun(runDirAbs), () => {
+      const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
+      if (ledger.stages.some((s) => s && s.stage_id === stageId)) {
+        return { error: `Stage '${stageId}' is already registered in ${ledgerPath}; refusing overwrite` };
       }
-    }
 
-    const entry = {
-      stage_id: stageId,
-      hypothesis: String(flags.hypothesis).trim(),
-      axis: String(flags.axis).trim(),
-      pass_criteria: String(flags['pass-criteria']).trim(),
-      kill_criteria: String(flags['kill-criteria']).trim(),
-      min_practical_effect: minPracticalEffect,
-      dumb_baseline: parseStageDumbBaseline(flags['dumb-baseline']),
-      dataset_split_hashes: parseStageDatasetHashes(flags['dataset-hashes']),
-      compute_budget: flags.budget !== undefined ? String(flags.budget).trim() : null,
-      status: 'PRE_REGISTERED',
-      registered_at: new Date().toISOString(),
-      completed_at: null,
-      evidence: null,
-      observed_effect: null,
-      metrics: null,
-    };
+      let minPracticalEffect = null;
+      if (flags['min-effect'] !== undefined) {
+        const rawMin = String(flags['min-effect']).trim();
+        if (rawMin) {
+          const parsedNum = Number(rawMin);
+          minPracticalEffect = Number.isFinite(parsedNum) ? parsedNum : rawMin;
+        }
+      }
 
-    ledger.stages.push(entry);
-    saveStageLedgerAtomic(ledgerPath, ledger);
+      const entry = {
+        stage_id: stageId,
+        hypothesis: String(flags.hypothesis).trim(),
+        axis: String(flags.axis).trim(),
+        pass_criteria: String(flags['pass-criteria']).trim(),
+        kill_criteria: String(flags['kill-criteria']).trim(),
+        min_practical_effect: minPracticalEffect,
+        dumb_baseline: parseStageDumbBaseline(flags['dumb-baseline']),
+        dataset_split_hashes: parseStageDatasetHashes(flags['dataset-hashes']),
+        compute_budget: flags.budget !== undefined ? String(flags.budget).trim() : null,
+        status: 'PRE_REGISTERED',
+        registered_at: new Date().toISOString(),
+        completed_at: null,
+        evidence: null,
+        observed_effect: null,
+        metrics: null,
+      };
+
+      ledger.stages.push(entry);
+      saveStageLedgerAtomic(ledgerPath, ledger);
+      return { ledger, entry };
+    }, { label: 'stage-ledger' });
+    if (out.error) die(out.error, 1);
     emitJson({
       ok: true,
       action: 'register',
       ledger_path: ledgerPath,
-      run_dir: ledger.run_dir,
-      stage: entry,
-      stages_count: ledger.stages.length,
+      run_dir: out.ledger.run_dir,
+      stage: out.entry,
+      stages_count: out.ledger.stages.length,
     });
     return;
   }
@@ -8876,38 +9015,6 @@ function cmdStage(argv) {
       die(`Invalid --outcome: ${flags.outcome} (must be PASS or KILL_STAGE)`);
     }
 
-    if (!fs.existsSync(ledgerPath)) {
-      die(`Stage ledger not found at ${ledgerPath}; register stage '${stageId}' first`, 1);
-    }
-    const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
-    const stage = ledger.stages.find((s) => s && s.stage_id === stageId);
-    if (!stage) {
-      die(`Stage '${stageId}' not found in ${ledgerPath}; register it first`, 1);
-    }
-    if (stage.status !== 'PRE_REGISTERED') {
-      die(`Stage '${stageId}' is already completed with status '${stage.status}'; refusing re-completion`, 1);
-    }
-
-    const forceOrder = Boolean(flags['force-order']);
-    if (!forceOrder) {
-      const upperId = stageId.toUpperCase();
-      if (upperId.startsWith('G1')) {
-        const hasG0Pass = ledger.stages.some(
-          (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G0') && s.status === 'PASSED'
-        );
-        if (!hasG0Pass) {
-          die(`Sequential gate violation: cannot complete '${stageId}' before a G0* stage has status 'PASSED' (pass --force-order to override)`, 1);
-        }
-      } else if (upperId.startsWith('G2')) {
-        const hasG1Pass = ledger.stages.some(
-          (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G1') && s.status === 'PASSED'
-        );
-        if (!hasG1Pass) {
-          die(`Sequential gate violation: cannot complete '${stageId}' before a G1* stage has status 'PASSED' (pass --force-order to override)`, 1);
-        }
-      }
-    }
-
     let observedEffect;
     if (flags['observed-effect'] !== undefined) {
       const parsedObs = Number(String(flags['observed-effect']).trim());
@@ -8915,20 +9022,6 @@ function cmdStage(argv) {
         die(`Invalid --observed-effect: ${flags['observed-effect']}`);
       }
       observedEffect = parsedObs;
-    }
-
-    if (
-      outcome === 'PASS' &&
-      typeof stage.min_practical_effect === 'number' &&
-      Number.isFinite(stage.min_practical_effect) &&
-      observedEffect !== undefined &&
-      observedEffect < stage.min_practical_effect &&
-      !forceOrder
-    ) {
-      die(
-        `Minimum practical effect gate failed: observed_effect (${observedEffect}) < pre-registered min_practical_effect (${stage.min_practical_effect}). Record --outcome KILL_STAGE or pass --force-order to override.`,
-        1
-      );
     }
 
     let parsedMetrics = undefined;
@@ -8950,75 +9043,147 @@ function cmdStage(argv) {
       holdoutMetricVal = hm;
     }
 
+    const forceOrder = Boolean(flags['force-order']);
     const holdoutId = flags['holdout-id'] ? String(flags['holdout-id']).trim() : null;
     const ackDegradedHoldout = Boolean(flags['ack-degraded-holdout']);
-    let holdoutProjectRoot = null;
-    if (holdoutId) {
-      holdoutProjectRoot = resolveProjectRootForHoldout(flags['repo-root']);
-      const { entry: existingHoldout } = getHoldoutEntry(holdoutProjectRoot, holdoutId);
-      const priorOpens = existingHoldout ? Number(existingHoldout.opens_count || 0) : 0;
-      if (priorOpens >= 1 && !ackDegradedHoldout) {
-        die(
-          `Holdout budget exhausted: '${holdoutId}' has already been opened ${priorOpens} time(s) in autoresearch/holdout-ledger.json. NEVER label a re-opened holdout single_shot_sealed; rotate to an untouched split or pass --ack-degraded-holdout with explicit user approval.`,
-          1
-        );
+    const holdoutProjectRoot = holdoutId ? resolveProjectRootForHoldout(flags['repo-root']) : null;
+
+    const completeRes = withFileLock(stageLedgerLockPathForRun(runDirAbs), () => {
+      if (!fs.existsSync(ledgerPath)) {
+        return { dieMsg: `Stage ledger not found at ${ledgerPath}; register stage '${stageId}' first`, dieCode: 1 };
       }
-    }
+      const { ledger } = loadStageLedger(ledgerPath, runDirLabel);
+      const stage = ledger.stages.find((s) => s && s.stage_id === stageId);
+      if (!stage) {
+        return { dieMsg: `Stage '${stageId}' not found in ${ledgerPath}; register it first`, dieCode: 1 };
+      }
+      if (stage.status !== 'PRE_REGISTERED') {
+        return { dieMsg: `Stage '${stageId}' is already completed with status '${stage.status}'; refusing re-completion`, dieCode: 1 };
+      }
 
-    stage.status = outcome === 'PASS' ? 'PASSED' : 'KILLED';
-    stage.completed_at = new Date().toISOString();
-    stage.evidence = String(flags.evidence).trim();
-    if (observedEffect !== undefined) {
-      stage.observed_effect = observedEffect;
-    }
-    if (parsedMetrics !== undefined) {
-      stage.metrics = parsedMetrics;
-    }
+      if (outcome === 'PASS' && stageId.toUpperCase().startsWith('G2')) {
+        const hasContract = fs.existsSync(contractPathForRun(runDirAbs));
+        const hasAudit = fs.existsSync(evalAuditPathForRun(runDirAbs));
+        if (hasContract || hasAudit) {
+          const eaDoc = loadEvalAuditDoc(runDirAbs);
+          if (eaDoc?.by_profile?.strict?.promotion_eligible !== true) {
+            return {
+              exitCode: 3,
+              json: {
+                ok: false,
+                reason: 'g2_strict_eval_audit_required',
+                error: `Cannot mark '${stageId}' PASS without by_profile.strict.promotion_eligible === true in eval-audit.json (cannot be overridden by --force-order).`,
+              },
+            };
+          }
+        }
+      }
 
-    const stageWarnings = [];
-    let holdoutRecord = null;
-    if (holdoutId) {
-      holdoutRecord = recordHoldoutOpen(holdoutProjectRoot, {
-        holdoutId,
-        runDir: ledger.run_dir,
-        source: 'staged',
-        metric: holdoutMetricVal !== undefined ? holdoutMetricVal : observedEffect,
-        ok: outcome === 'PASS',
-        notes: `stage:${stageId}`,
-      });
-      stage.holdout_ledger = {
-        holdout_id: holdoutRecord.holdout_id,
-        opens_count: holdoutRecord.opens_count,
-        degraded: holdoutRecord.degraded,
-        seal_status: holdoutRecord.seal_status,
+      if (!forceOrder) {
+        const upperId = stageId.toUpperCase();
+        if (upperId.startsWith('G1')) {
+          const hasG0Pass = ledger.stages.some(
+            (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G0') && s.status === 'PASSED'
+          );
+          if (!hasG0Pass) {
+            return { dieMsg: `Sequential gate violation: cannot complete '${stageId}' before a G0* stage has status 'PASSED' (pass --force-order to override)`, dieCode: 1 };
+          }
+        } else if (upperId.startsWith('G2')) {
+          const hasG1Pass = ledger.stages.some(
+            (s) => s && String(s.stage_id || '').toUpperCase().startsWith('G1') && s.status === 'PASSED'
+          );
+          if (!hasG1Pass) {
+            return { dieMsg: `Sequential gate violation: cannot complete '${stageId}' before a G1* stage has status 'PASSED' (pass --force-order to override)`, dieCode: 1 };
+          }
+        }
+      }
+
+      if (
+        outcome === 'PASS' &&
+        typeof stage.min_practical_effect === 'number' &&
+        Number.isFinite(stage.min_practical_effect) &&
+        observedEffect !== undefined &&
+        observedEffect < stage.min_practical_effect &&
+        !forceOrder
+      ) {
+        return {
+          dieMsg: `Minimum practical effect gate failed: observed_effect (${observedEffect}) < pre-registered min_practical_effect (${stage.min_practical_effect}). Record --outcome KILL_STAGE or pass --force-order to override.`,
+          dieCode: 1,
+        };
+      }
+
+      if (holdoutId) {
+        const { entry: existingHoldout } = getHoldoutEntry(holdoutProjectRoot, holdoutId);
+        const priorOpens = existingHoldout ? Number(existingHoldout.opens_count || 0) : 0;
+        if (priorOpens >= 1 && !ackDegradedHoldout) {
+          return {
+            dieMsg: `Holdout budget exhausted: '${holdoutId}' has already been opened ${priorOpens} time(s) in autoresearch/holdout-ledger.json. NEVER label a re-opened holdout single_shot_sealed; rotate to an untouched split or pass --ack-degraded-holdout with explicit user approval.`,
+            dieCode: 1,
+          };
+        }
+      }
+
+      stage.status = outcome === 'PASS' ? 'PASSED' : 'KILLED';
+      stage.completed_at = new Date().toISOString();
+      stage.evidence = String(flags.evidence).trim();
+      if (observedEffect !== undefined) {
+        stage.observed_effect = observedEffect;
+      }
+      if (parsedMetrics !== undefined) {
+        stage.metrics = parsedMetrics;
+      }
+
+      const stageWarnings = [];
+      let holdoutRecord = null;
+      if (holdoutId) {
+        holdoutRecord = recordHoldoutOpen(holdoutProjectRoot, {
+          holdoutId,
+          runDir: ledger.run_dir,
+          source: 'staged',
+          metric: holdoutMetricVal !== undefined ? holdoutMetricVal : observedEffect,
+          ok: outcome === 'PASS',
+          notes: `stage:${stageId}`,
+        });
+        stage.holdout_ledger = {
+          holdout_id: holdoutRecord.holdout_id,
+          opens_count: holdoutRecord.opens_count,
+          degraded: holdoutRecord.degraded,
+          seal_status: holdoutRecord.seal_status,
+        };
+        if (holdoutRecord.warning) {
+          stageWarnings.push(`adaptive_holdout_reuse: ${holdoutRecord.warning}`);
+        }
+      }
+      if (stageId.toUpperCase().startsWith('G2') && outcome === 'PASS') {
+        if (!fs.existsSync(path.join(runDirAbs, 'stage-report.md'))) {
+          stageWarnings.push('missing_stage_report: G2 passed without <run_dir>/stage-report.md');
+        }
+        if (!fs.existsSync(path.join(runDirAbs, 'critic-report.json'))) {
+          stageWarnings.push('missing_critic_report: G2 passed without blind Critic audit (<run_dir>/critic-report.json)');
+        }
+        if (!holdoutId) {
+          stageWarnings.push('untracked_holdout_check: if G2 evaluated a sealed/project holdout split, pass --holdout-id <id> so autoresearch/holdout-ledger.json records consumption');
+        }
+      }
+
+      saveStageLedgerAtomic(ledgerPath, ledger);
+      return {
+        exitCode: 0,
+        json: {
+          ok: true,
+          action: 'complete',
+          ledger_path: ledgerPath,
+          run_dir: ledger.run_dir,
+          force_order: forceOrder,
+          stage,
+          ...(holdoutRecord ? { holdout_ledger: stage.holdout_ledger } : {}),
+          ...(stageWarnings.length > 0 ? { warnings: stageWarnings } : {}),
+        },
       };
-      if (holdoutRecord.warning) {
-        stageWarnings.push(`adaptive_holdout_reuse: ${holdoutRecord.warning}`);
-      }
-    }
-    if (stageId.toUpperCase().startsWith('G2') && outcome === 'PASS') {
-      if (!fs.existsSync(path.join(runDirAbs, 'stage-report.md'))) {
-        stageWarnings.push('missing_stage_report: G2 passed without <run_dir>/stage-report.md');
-      }
-      if (!fs.existsSync(path.join(runDirAbs, 'critic-report.json'))) {
-        stageWarnings.push('missing_critic_report: G2 passed without blind Critic audit (<run_dir>/critic-report.json)');
-      }
-      if (!holdoutId) {
-        stageWarnings.push('untracked_holdout_check: if G2 evaluated a sealed/project holdout split, pass --holdout-id <id> so autoresearch/holdout-ledger.json records consumption');
-      }
-    }
-
-    saveStageLedgerAtomic(ledgerPath, ledger);
-    emitJson({
-      ok: true,
-      action: 'complete',
-      ledger_path: ledgerPath,
-      run_dir: ledger.run_dir,
-      force_order: forceOrder,
-      stage,
-      ...(holdoutRecord ? { holdout_ledger: stage.holdout_ledger } : {}),
-      ...(stageWarnings.length > 0 ? { warnings: stageWarnings } : {}),
-    });
+    }, { label: 'stage-ledger' });
+    if (completeRes.dieMsg) die(completeRes.dieMsg, completeRes.dieCode);
+    emitJson(completeRes.json);
+    if (completeRes.exitCode !== 0) process.exit(completeRes.exitCode);
     return;
   }
 
@@ -9909,10 +10074,11 @@ function getChangedFilesForBaseline(baseSha, incSha, repoRoot) {
 function cmdEvalAudit(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'eval-audit',
-    repeatableKeys: ['scope', 'guard-metric', 'holdout', 'pareto-metric'],
+    repeatableKeys: ['scope', 'guard-metric', 'holdout', 'pareto-metric', 'legacy-scope'],
     allowedKeys: [
       'verify', 'confirm', 'guard', 'guard-metric', 'scope', 'metric',
       'direction', 'objective', 'pareto-metric', 'smoke-cmd', 'repeats',
+      'profile', 'legacy-scope', 'outcome-contract', 'run-dir',
       'dev-split', 'confirm-split', 'holdout-split', 'holdout', 'timeout',
       'repo-root', 'out',
     ],
@@ -9923,6 +10089,11 @@ function cmdEvalAudit(argv) {
   }
   if (!flags.verify) die('--verify is required');
   if (!flags.metric) die('--metric is required');
+
+  const profile = flags.profile !== undefined ? String(flags.profile).trim().toLowerCase() : 'strict';
+  if (!['strict', 'explore'].includes(profile)) {
+    die(`Invalid --profile: ${flags.profile} (must be strict or explore)`, 64);
+  }
 
   const direction = flags.direction || 'higher_is_better';
   if (!['higher_is_better', 'lower_is_better'].includes(direction)) {
@@ -9944,7 +10115,7 @@ function cmdEvalAudit(argv) {
     die('--pareto-metric requires --objective pareto', 64);
   }
 
-  let repeats = EVAL_AUDIT_DEFAULT_REPEATS;
+  let repeats = profile === 'explore' ? 1 : EVAL_AUDIT_DEFAULT_REPEATS;
   if (flags.repeats !== undefined) {
     const rawR = Number(flags.repeats);
     if (!Number.isInteger(rawR) || rawR < 1 || rawR > EVAL_AUDIT_MAX_REPEATS) {
@@ -9970,11 +10141,15 @@ function cmdEvalAudit(argv) {
   const res = runEvalAudit(
     {
       repoRoot,
+      profile,
       verifyCmd: flags.verify,
       confirmCmd: flags.confirm || null,
       guardCmd: flags.guard || null,
       guardMetricRules: splitListValues(flags['guard-metric'], ';'),
       scope: splitListValues(flags.scope, ','),
+      legacyScope: splitListValues(flags['legacy-scope'], ','),
+      outcomeContractPath: flags['outcome-contract'] || null,
+      runDir: flags['run-dir'] || null,
       metric: flags.metric,
       direction,
       objectiveMode,
@@ -9987,6 +10162,7 @@ function cmdEvalAudit(argv) {
       holdoutPatterns: splitListValues(flags.holdout, ','),
       timeoutSec,
       outPath: flags.out || null,
+      inProcess: false,
     },
     {
       screenCommandJs,
@@ -10000,6 +10176,119 @@ function cmdEvalAudit(argv) {
       extractItemScoresFromDiagnostics,
     }
   );
+  emitJson(res.payload);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
+}
+
+function cmdContract(argv) {
+  const action = argv[0];
+  if (!action || action === '--help' || action === '-h' || action === 'help') {
+    printHelp('contract');
+    process.exit(0);
+  }
+  const allowedByAction = {
+    init: [
+      'run-dir', 'metric', 'direction', 'guard-metric', 'holdout',
+      'dev-split', 'confirm-split', 'holdout-split', 'split-mode',
+      'min-effect', 'timeout', 'dumb-baseline', 'input-manifest-sha',
+      'allow-external-tool', 'repo-root',
+    ],
+    status: ['run-dir', 'repo-root'],
+    amend: [
+      'run-dir', 'reason', 'metric', 'direction', 'guard-metric', 'holdout',
+      'dev-split', 'confirm-split', 'holdout-split', 'split-mode',
+      'min-effect', 'timeout', 'dumb-baseline', 'input-manifest-sha', 'repo-root',
+    ],
+    'amend-tools': ['run-dir', 'allow-external-tool', 'reason', 'repo-root'],
+    close: ['run-dir', 'reason', 'repo-root'],
+  };
+  if (!Object.prototype.hasOwnProperty.call(allowedByAction, action)) {
+    die(`Unknown contract subcommand: ${action}. Expected init|status|amend|amend-tools|close`, 64);
+  }
+  const flags = parseCliFlags(argv.slice(1), {
+    subcommand: `contract ${action}`,
+    repeatableKeys: ['guard-metric', 'holdout', 'allow-external-tool'],
+    allowedKeys: allowedByAction[action],
+  });
+  if (flags.help) {
+    printHelp('contract');
+    process.exit(0);
+  }
+  if (!flags['run-dir']) die('--run-dir is required for contract');
+  const baseDir = flags['repo-root'] ? path.resolve(process.cwd(), String(flags['repo-root'])) : process.cwd();
+  const topRes = runGit(['rev-parse', '--show-toplevel'], baseDir);
+  if (topRes.status !== 0) die('Directory is not inside a git repository');
+  const repoRoot = realpathSafe(topRes.stdout.trim());
+  const rd = resolveRunDirInsideAutoresearch(repoRoot, flags['run-dir']);
+  if (!rd.ok) die(rd.error, 3);
+  const runDirAbs = rd.absReal;
+
+  if (action === 'status') {
+    const loaded = loadContract(contractPathForRun(runDirAbs));
+    if (!loaded.exists) {
+      emitJson({ ok: false, reason: 'contract_not_found', error: `No outcome-contract.json at ${rd.rel}` });
+      process.exit(3);
+    }
+    if (loaded.corrupt) {
+      emitJson({ ok: false, reason: 'contract_corrupt', error: loaded.error });
+      process.exit(3);
+    }
+    emitJson({ ok: true, contract_path: toPosix(path.relative(repoRoot, contractPathForRun(runDirAbs))), contract: loaded.contract });
+    return;
+  }
+
+  let parsedDumb = undefined;
+  if (flags['dumb-baseline'] !== undefined) {
+    parsedDumb = parseStageDumbBaseline(flags['dumb-baseline']);
+  }
+  let parsedMinEff = undefined;
+  if (flags['min-effect'] !== undefined) {
+    const num = Number(flags['min-effect']);
+    parsedMinEff = Number.isFinite(num) ? num : String(flags['min-effect']).trim();
+  }
+
+  let res;
+  if (action === 'init') {
+    if (!flags.metric) die('--metric is required for contract init');
+    res = initContract(repoRoot, runDirAbs, {
+      metric: flags.metric,
+      direction: flags.direction || 'higher_is_better',
+      guardRules: splitListValues(flags['guard-metric'], ';'),
+      holdoutPatterns: splitListValues(flags.holdout, ','),
+      devSplit: flags['dev-split'] || null,
+      confirmSplit: flags['confirm-split'] || null,
+      holdoutSplit: flags['holdout-split'] || null,
+      splitMode: flags['split-mode'] || undefined,
+      minPracticalEffect: parsedMinEff ?? null,
+      timeoutBudgetSec: flags.timeout !== undefined ? Number(flags.timeout) : 60,
+      dumbBaseline: parsedDumb ?? null,
+      inputManifestSha: flags['input-manifest-sha'] || null,
+      allowedExternalTools: splitListValues(flags['allow-external-tool'], ','),
+    }, { parseSplitItemHashes });
+  } else if (action === 'amend') {
+    res = amendContract(repoRoot, runDirAbs, {
+      reason: flags.reason,
+      metric: flags.metric,
+      direction: flags.direction,
+      guardRules: flags['guard-metric'].length > 0 ? splitListValues(flags['guard-metric'], ';') : undefined,
+      holdoutPatterns: flags.holdout.length > 0 ? splitListValues(flags.holdout, ',') : undefined,
+      devSplit: flags['dev-split'] || null,
+      confirmSplit: flags['confirm-split'] || null,
+      holdoutSplit: flags['holdout-split'] || null,
+      splitMode: flags['split-mode'] || undefined,
+      minPracticalEffect: parsedMinEff,
+      timeoutBudgetSec: flags.timeout !== undefined ? Number(flags.timeout) : undefined,
+      dumbBaseline: parsedDumb,
+      inputManifestSha: flags['input-manifest-sha'],
+    }, { parseSplitItemHashes });
+  } else if (action === 'amend-tools') {
+    res = amendContractTools(runDirAbs, {
+      allowedExternalTools: splitListValues(flags['allow-external-tool'], ','),
+      reason: flags.reason,
+    });
+  } else {
+    res = closeContract(runDirAbs, flags.reason);
+  }
   emitJson(res.payload);
   if (res.exitCode !== 0) process.exit(res.exitCode);
 }
@@ -10174,7 +10463,7 @@ function cmdPareto(argv) {
 function cmdFinalize(argv) {
   const flags = parseCliFlags(argv, {
     subcommand: 'finalize',
-    allowedKeys: ['manifest', 'holdout-cmd', 'holdout-id', 'skip-holdout', 'ack-degraded-holdout', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
+    allowedKeys: ['manifest', 'holdout-cmd', 'holdout-id', 'skip-holdout', 'ack-degraded-holdout', 'ack-eval-audit-bypass', 'skip-baseline-holdout', 'publish-sim', 'sync-to', 'force'],
   });
   if (flags.help) {
     printHelp('finalize');
@@ -10218,9 +10507,27 @@ function cmdFinalize(argv) {
   const criticRejectCheat = Boolean(critic && String(critic?.verdict || '').toUpperCase() === 'REJECT_CHEAT');
   let criticMissingWarning = criticCorrupt ? `critic-report.json is corrupt or unreadable (${critic.error || 'parse error'}); treating fail-closed.` : null;
   let incumbentRestoreError = null;
+  const evalAuditBlock = getEvalAuditBlockReason(manifest);
+  const ackEvalAuditBypass = Boolean(flags['ack-eval-audit-bypass']);
 
   if (holdoutCmd && !flags['skip-holdout']) {
-    if ((criticRejectCheat || criticCorrupt) && !flags.force) {
+    if (evalAuditBlock && !ackEvalAuditBypass) {
+      manifest.holdout_result = {
+        executed_at: nowIso,
+        skipped: true,
+        reason: `blocked-by-${evalAuditBlock}`,
+        ok: false,
+        exit_code: null,
+        timed_out: false,
+        metric: null,
+        guard_passed: false,
+        guard_metrics: {},
+        baseline: null,
+        delta: null,
+        regression: false,
+        runtime_sec: 0,
+      };
+    } else if ((criticRejectCheat || criticCorrupt) && !flags.force) {
       manifest.holdout_result = {
         executed_at: nowIso,
         skipped: true,
@@ -10352,6 +10659,12 @@ function cmdFinalize(argv) {
         metric: incHoldout.metric,
         ok: incHoldout.ok,
       });
+      if (evalAuditBlock && ackEvalAuditBypass) {
+        manifest.eval_audit_bypassed = true;
+        if (manifest.eval_audit_summary && typeof manifest.eval_audit_summary === 'object') {
+          manifest.eval_audit_summary.promotion_eligible = false;
+        }
+      }
 
       manifest.holdout_result = {
         executed_at: nowIso,
@@ -10395,6 +10708,12 @@ function cmdFinalize(argv) {
       fresh.closed_at = nowIso;
       fresh.holdout_result = manifest.holdout_result;
       fresh.swarm_worktrees = manifest.swarm_worktrees || {};
+      if (manifest.eval_audit_bypassed === true) {
+        fresh.eval_audit_bypassed = true;
+        if (fresh.eval_audit_summary && typeof fresh.eval_audit_summary === 'object') {
+          fresh.eval_audit_summary.promotion_eligible = false;
+        }
+      }
     });
     return { blocked: false };
   });
@@ -10417,7 +10736,9 @@ function cmdFinalize(argv) {
   const holdoutFailed = Boolean(manifest.holdout_result && manifest.holdout_result.ok === false && !manifest.holdout_result.skipped);
   const holdoutRegression = manifest.holdout_result?.regression === true;
   let validatedSuppressedReason = null;
-  if (criticCorrupt) {
+  if (evalAuditBlock || manifest.eval_audit_bypassed === true) {
+    validatedSuppressedReason = manifest.eval_audit_bypassed === true ? 'eval-audit-bypassed' : evalAuditBlock;
+  } else if (criticCorrupt) {
     validatedSuppressedReason = 'corrupt-critic-report';
   } else if (criticRejectCheat) {
     validatedSuppressedReason = 'critic-reject-cheat';
@@ -10937,6 +11258,7 @@ function cmdAmend(argv) {
   }
 
   // Step 1: Dual-Rubric Rescore in working tree BEFORE any git/worktree/swarm/manifest/TSV mutation
+  const amendPreStatus = gitStatusPorcelain(manifest.repo_root);
   let newIncEval;
   try {
     newIncEval = runFullRubricSuite(manifest);
@@ -11020,6 +11342,101 @@ function cmdAmend(argv) {
       }
       newBaseEval = baseEvalOut;
     }
+  }
+
+  // Step 1.5: Transactional Pre-Commit Strict eval-audit Re-Audit (before any git commit)
+  let amendEvalAuditPayload = null;
+  let amendEvalAuditSummary = null;
+  const eaPathForAmend = evalAuditPathForRun(runDirAbs);
+  if (manifest.eval_audit_summary || fs.existsSync(eaPathForAmend)) {
+    const cPathAmend = contractPathForRun(runDirAbs);
+    let amendContract = null;
+    let amendReusedReceipt = null;
+    if (fs.existsSync(cPathAmend)) {
+      const cLoaded = loadContract(cPathAmend);
+      if (!cLoaded.exists || cLoaded.corrupt) {
+        releaseAmendRepairLock();
+        emitJson({ ok: false, status: 'contract_amend_required', error: 'Outcome contract missing or corrupt during amend apply.' });
+        process.exit(3);
+      }
+      amendContract = cLoaded.contract;
+      const matchRes = checkManifestMatchesContract(manifest, amendContract);
+      if (!matchRes.ok) {
+        releaseAmendRepairLock();
+        emitJson({ ok: false, status: 'contract_amend_required', diffs: matchRes.diffs, error: `Manifest diverges from outcome-contract.json (${matchRes.diffs.join(', ')}); amend contract first.` });
+        process.exit(3);
+      }
+    }
+    const eaCfg = manifest.eval_audit_config || {};
+    const prevEaDoc = loadEvalAuditDoc(runDirAbs);
+    const prevStrictRec = prevEaDoc?.by_profile?.strict || null;
+    if (amendContract && amendContract.split_mode === 'splits' && prevStrictRec?.check6_receipt) {
+      const rec = prevStrictRec.check6_receipt;
+      const liveOk = ['PASS', 'WARN'].includes(rec.status) && rec.overlaps_zero === true
+        && rec.contract_sha256 === (amendContract.contract_sha256 || computeContractSha256(amendContract));
+      let splitsMatch = liveOk;
+      if (splitsMatch) {
+        for (const [label, rawSplit] of [['dev', eaCfg.dev_split], ['confirm', eaCfg.confirm_split]]) {
+          const expected = amendContract.split_hashes?.[label]?.content_sha256;
+          if (!expected) continue;
+          if (!rawSplit || sha256FileChunked(path.resolve(manifest.repo_root, rawSplit)) !== expected) {
+            splitsMatch = false;
+            break;
+          }
+        }
+      }
+      if (splitsMatch) amendReusedReceipt = rec;
+    }
+    const amendAuditRes = runEvalAudit(
+      {
+        repoRoot: manifest.repo_root,
+        profile: 'strict',
+        verifyCmd: manifest.verify_cmd,
+        confirmCmd: manifest.confirm_cmd || null,
+        guardCmd: manifest.guard_cmd || null,
+        guardMetricRules: manifest.guard_metric_rules || [],
+        scope: manifest.scope || [],
+        legacyScope: eaCfg.legacy_scope || [],
+        outcomeContractPath: fs.existsSync(cPathAmend) ? cPathAmend : null,
+        metric: manifest.metric,
+        direction: manifest.direction,
+        objectiveMode: manifest.objective_mode === 'pareto' ? 'pareto' : 'scalar',
+        paretoObjectives: manifest.objectives || null,
+        smokeCmd: manifest.smoke_cmd || null,
+        repeats: eaCfg.repeats ?? EVAL_AUDIT_DEFAULT_REPEATS,
+        devSplit: amendReusedReceipt ? null : (eaCfg.dev_split || null),
+        confirmSplit: amendReusedReceipt ? null : (eaCfg.confirm_split || null),
+        reusedCheck6Receipt: amendReusedReceipt,
+        reusedReceiptLabel: `check6_reused_across_amend:${entry.id}`,
+        holdoutPatterns: manifest.holdout_patterns || [],
+        timeoutSec: eaCfg.timeout_sec ?? Math.min(300, Number(manifest.timeout_sec || 60)),
+        preStatus: amendPreStatus,
+        inProcess: true,
+        persist: false,
+      },
+      {
+        screenCommandJs,
+        extractCommandFileRefs,
+        matchesAnyGlob,
+        matchesHoldout,
+        gitStatusPorcelain,
+        isTransientCachePath,
+        runShellCmd,
+        parseEvalOutput,
+        extractItemScoresFromDiagnostics,
+      }
+    );
+    if (amendAuditRes.exitCode !== 0) {
+      releaseAmendRepairLock();
+      emitJson({
+        ok: false,
+        status: 'amend-eval-audit-failed',
+        eval_audit: amendAuditRes.payload,
+      });
+      process.exit(3);
+    }
+    amendEvalAuditPayload = amendAuditRes.payload;
+    amendEvalAuditSummary = amendAuditRes.payload.summary;
   }
 
   // Step 2: Atomic Commit, Token Invalidation, Worktree Sync (continueOnError)
@@ -11150,9 +11567,62 @@ function cmdAmend(argv) {
     },
   ];
 
+  if (amendEvalAuditPayload) {
+    const existingEa = loadEvalAuditDoc(runDirAbs) || {
+      schema_version: '1.0',
+      by_profile: { strict: null, explore: null },
+      latest: null,
+      history: [],
+    };
+    const nextRecord = {
+      profile: amendEvalAuditPayload.profile,
+      verdict: amendEvalAuditPayload.verdict,
+      ready_for_rsi: amendEvalAuditPayload.ready_for_rsi,
+      promotion_eligible: amendEvalAuditPayload.promotion_eligible,
+      promotion_blockers: amendEvalAuditPayload.promotion_blockers,
+      inline_evaluator: amendEvalAuditPayload.inline_evaluator,
+      architecture_coupled: amendEvalAuditPayload.architecture_coupled,
+      contract_sha256: amendEvalAuditPayload.contract_sha256,
+      command_hashes: amendEvalAuditPayload.command_hashes,
+      evaluator_script_hashes: amendEvalAuditPayload.evaluator_script_hashes,
+      check6_receipt: amendEvalAuditPayload.check6_receipt,
+      audited_at: amendEvalAuditPayload.audited_at,
+      rubric_epoch: nextRubricEpoch,
+      summary: amendEvalAuditPayload.summary,
+      checks: amendEvalAuditPayload.checks,
+      findings: amendEvalAuditPayload.findings,
+    };
+    const eaHistory = Array.isArray(existingEa.history) ? [...existingEa.history] : [];
+    if (existingEa.latest) {
+      eaHistory.push({
+        profile: existingEa.latest.profile,
+        verdict: existingEa.latest.verdict,
+        promotion_eligible: existingEa.latest.promotion_eligible,
+        contract_sha256: existingEa.latest.contract_sha256,
+        rubric_epoch: existingEa.latest.rubric_epoch ?? prevEpoch,
+        audited_at: existingEa.latest.audited_at,
+      });
+    }
+    const nextEaDoc = {
+      schema_version: '1.0',
+      by_profile: {
+        strict: nextRecord,
+        explore: existingEa.by_profile?.explore || null,
+      },
+      latest: nextRecord,
+      history: eaHistory.slice(-30),
+    };
+    amendTxEntries.push({
+      shaKey: 'eval_audit_sha',
+      file: EVAL_AUDIT_FILE,
+      content: JSON.stringify(nextEaDoc, null, 2) + '\n',
+    });
+  }
+
   manifest = commitItemsTx(manifestPath, runDirAbs, amendTxEntries, (fresh) => {
     fresh.protected_hashes = manifest.protected_hashes || fresh.protected_hashes;
     fresh.external_tool_hashes = manifest.external_tool_hashes || fresh.external_tool_hashes;
+    if (amendEvalAuditSummary) fresh.eval_audit_summary = amendEvalAuditSummary;
     if (manifest.swarm_worktrees) fresh.swarm_worktrees = manifest.swarm_worktrees;
     fresh.baseline = nextBaseline;
     fresh.incumbent = nextIncumbent;
@@ -11279,6 +11749,9 @@ switch (subcmd) {
   case 'eval-audit':
     cmdEvalAudit(rest);
     break;
+  case 'contract':
+    cmdContract(rest);
+    break;
   case 'init':
     cmdInit(rest);
     break;
@@ -11343,5 +11816,5 @@ switch (subcmd) {
     cmdFinalize(rest);
     break;
   default:
-    die('Usage: rsi-gate.mjs {eval-audit|init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|probe|pareto|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
+    die('Usage: rsi-gate.mjs {eval-audit|contract|init|check-scope|rollback|evaluate|fork-prep|worktree-prep|worktree-sync|worktree-clean|sim|regret|repair-checkout|repair-abandon|stepping-stone|probe|pareto|stage|holdout|critic-packet|brief|amend|finalize} [options]', 64);
 }

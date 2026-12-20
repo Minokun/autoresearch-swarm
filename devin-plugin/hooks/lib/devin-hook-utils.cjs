@@ -79,7 +79,7 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
   let dirLatest = 0;
 
   for (const f of files) {
-    if (f !== '.ar-active' && f !== 'orchestrator-state.json' && !f.endsWith('-results.tsv') && !f.endsWith('.tsv')) {
+    if (f !== '.ar-active' && f !== 'orchestrator-state.json' && f !== 'swarm-state.json' && !f.endsWith('-results.tsv') && !f.endsWith('.tsv')) {
       continue;
     }
     const fp = path.join(subdir, f);
@@ -90,13 +90,43 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
       continue;
     }
     if (now - fstat.mtimeMs > maxAge) continue;
+    if (f === 'swarm-state.json') {
+      try {
+        const swarm = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (!swarm || swarm.status !== 'active') continue;
+      } catch {
+        continue;
+      }
+    }
     if (fstat.mtimeMs > dirLatest) dirLatest = fstat.mtimeMs;
     if (f === 'orchestrator-state.json') stateFile = fp;
     if (f.endsWith('.tsv')) tsvFile = fp;
   }
 
-  if (dirLatest <= 0) return null;
-  return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
+  let contractState = null;
+  let contractMtime = 0;
+  const manifestPath = path.join(subdir, 'rsi-manifest.json');
+  const contractPath = path.join(subdir, 'outcome-contract.json');
+  if (!fs.existsSync(manifestPath) && fs.existsSync(contractPath)) {
+    try {
+      contractMtime = fs.statSync(contractPath).mtimeMs || now;
+      const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+      if (c && c.status !== 'closed') contractState = 'open';
+    } catch {
+      contractState = 'corrupt';
+      contractMtime = contractMtime || now;
+    }
+  }
+
+  if (dirLatest <= 0 && !contractState) return null;
+  return {
+    dir: subdir,
+    stateFile,
+    tsvFile,
+    mtime: dirLatest || contractMtime || now,
+    isWorktree,
+    ...(contractState ? { contractState } : {}),
+  };
 }
 
 function resolveGitWorktreeContext(cwd) {
@@ -133,33 +163,34 @@ function resolveGitWorktreeContext(cwd) {
   }
 }
 
-function findActiveRun(cwd, ttlMs) {
-  if (process.env.AR_ACTIVE === '1') {
-    return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
-  }
+function findActiveRuns(cwd, ttlMs) {
   const maxAge = typeof ttlMs === 'number'
     ? ttlMs
     : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
   const now = Date.now();
 
-  let best = null;
-  let bestMtime = 0;
+  const runs = [];
   const seenDirs = new Set();
+
+  if (process.env.AR_ACTIVE === '1') {
+    const arDir = path.join(cwd, 'autoresearch');
+    seenDirs.add(realpathSafe(arDir));
+    runs.push({ dir: arDir, stateFile: null, tsvFile: null, mtime: now });
+  }
 
   const consider = (cand) => {
     if (!cand) return;
     const key = realpathSafe(cand.dir);
     if (seenDirs.has(key)) return;
     seenDirs.add(key);
-    if (cand.mtime > bestMtime) {
-      bestMtime = cand.mtime;
-      best = {
-        dir: cand.dir,
-        stateFile: cand.stateFile,
-        tsvFile: cand.tsvFile,
-        ...(cand.isWorktree ? { isWorktree: true } : {}),
-      };
-    }
+    runs.push({
+      dir: cand.dir,
+      stateFile: cand.stateFile,
+      tsvFile: cand.tsvFile,
+      mtime: cand.mtime || 0,
+      ...(cand.isWorktree ? { isWorktree: true } : {}),
+      ...(cand.contractState ? { contractState: cand.contractState } : {}),
+    });
   };
 
   const scanArDir = (arDir, markAsWorktree) => {
@@ -200,7 +231,13 @@ function findActiveRun(cwd, ttlMs) {
     }
   }
 
-  return best;
+  runs.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  return runs;
+}
+
+function findActiveRun(cwd, ttlMs) {
+  const runs = findActiveRuns(cwd, ttlMs);
+  return runs[0] || null;
 }
 
 function readTsvTail(filePath, n) {
@@ -568,6 +605,7 @@ module.exports = {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  findActiveRuns,
   readTsvTail,
   shellSegments,
   shellSegmentsWithEnv,

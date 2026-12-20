@@ -14,6 +14,7 @@ const {
   realpathSafe,
   resolveGitWorktreeContext,
   findActiveRun,
+  findActiveRuns,
   shellSegments,
   shellSegmentsWithEnv,
   askPermission,
@@ -47,7 +48,12 @@ const CONTROL_PLANE_FILES = new Set([
   'eval-amendments.json',
   'guard-margins.jsonl',
   'guard-margin-drift.json',
-  'pareto-frontier.json'
+  'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json'
 ]);
 const DEFAULT_PROTECTED_RE = /(^|[\/_-])(holdout|heldout|ground[-_]?truth|golden|eval[-_]?set|test[-_]?labels)([\/._-]|$)/i;
 const SIBLING_RUN_DIR_RE =
@@ -69,7 +75,12 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'eval-amendments.json',
   'guard-margins.jsonl',
   'guard-margin-drift.json',
-  'pareto-frontier.json'
+  'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json'
 ]);
 
 function isProbeResultRel(rel) {
@@ -173,7 +184,25 @@ function isInsideDir(absTarget, absRoot) {
   return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
+const ALL_RUN_DIR_RE = /^autoresearch\/[^/]+\//;
+const BUILTIN_AUTORESEARCH_SKILL_RE = /^(autoresearch:)?autoresearch(:|$)/i;
+
+function readOpenContract(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
+  const contractPath = path.join(activeDir, 'outcome-contract.json');
+  if (!fs.existsSync(contractPath)) return null;
+  try {
+    const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return { _corrupt: true };
+    if (c.status === 'closed') return null;
+    return c;
+  } catch {
+    return { _corrupt: true };
+  }
+}
+
 function readOpenManifest(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
   const manifestPath = path.join(activeDir, 'rsi-manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
   let manifest;
@@ -186,6 +215,145 @@ function readOpenManifest(activeDir) {
     return null;
   }
   return manifest;
+}
+
+function checkControlPlaneGuard(cwd, mode, targetPath, activeRuns) {
+  const isRead = mode === 'read' || READ_TOOLS.has(mode);
+  const isWrite = mode === 'write' || WRITE_TOOLS.has(mode);
+  if (!isRead && !isWrite) return null;
+  const wtCtx = resolveGitWorktreeContext(cwd);
+  const roots = [realpathSafe(cwd)];
+  if (wtCtx && wtCtx.originRepoRoot && !roots.includes(wtCtx.originRepoRoot)) roots.push(wtCtx.originRepoRoot);
+  if (wtCtx && wtCtx.worktreeRoot && !roots.includes(wtCtx.worktreeRoot)) roots.push(wtCtx.worktreeRoot);
+  const absTarget = path.isAbsolute(targetPath)
+    ? realpathSafe(targetPath)
+    : realpathSafe(path.resolve(cwd, targetPath));
+  if (isWrite) {
+    for (const rootDir of roots) {
+      if (!isInsideDir(absTarget, rootDir)) continue;
+      const rel = toPosix(path.relative(rootDir, absTarget));
+      if (rel === 'autoresearch/external-caps-policy.json') {
+        return { decision: 'deny', category: 'control-plane-guard', reason: "Autoresearch control-plane guard: 'autoresearch/external-caps-policy.json' is user-owned and read-only to agents." };
+      }
+      if (rel === 'autoresearch/holdout-ledger.json') {
+        return { decision: 'deny', category: 'control-plane-guard', reason: "Autoresearch control-plane guard: 'autoresearch/holdout-ledger.json' is managed exclusively by rsi-gate.mjs." };
+      }
+      if (rel === 'autoresearch/sim' || rel.startsWith('autoresearch/sim/')) {
+        return { decision: 'deny', category: 'sim-guard', reason: `Autoresearch SIM-guard: '${rel}' is managed exclusively by 'rsi-gate.mjs sim publish'.` };
+      }
+      if (rel === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(rel)) {
+        return { decision: 'deny', category: 'control-plane-guard', reason: `Autoresearch control-plane guard: '${rel}' is managed exclusively by 'learnings.mjs'.` };
+      }
+      const m = rel.match(ALL_RUN_DIR_RE);
+      if (m) {
+        const base = path.posix.basename(rel);
+        const sibRel = rel.slice(m[0].length);
+        if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel) || isProbeResultRel(sibRel)) {
+          return { decision: 'deny', category: 'control-plane-guard', reason: `Autoresearch RSI control-plane guard: '${rel}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs / route-planner.mjs and cannot be hand-edited.` };
+        }
+      }
+    }
+  }
+  if (isRead && Array.isArray(activeRuns) && activeRuns.length > 0) {
+    for (const ar of activeRuns) {
+      if (!ar || !ar.dir) continue;
+      const c = readOpenContract(ar.dir);
+      if (!c || c._corrupt) continue;
+      for (const rootDir of roots) {
+        if (!isInsideDir(absTarget, rootDir)) continue;
+        const rel = toPosix(path.relative(rootDir, absTarget));
+        if (matchesHoldout(rel, c.holdout_patterns) || (c.split_mode === 'splits' && isProtectedEvalPath(rel))) {
+          return { decision: 'deny', category: 'holdout-read-guard', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeExternalToolCall(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const rawName = String(input.skill || input.name || '').trim();
+    return { kind: 'skill', rawName, id: `skill:${rawName}` };
+  }
+  if (typeof toolName === 'string' && toolName.startsWith('mcp__')) {
+    const rest = toolName.slice('mcp__'.length);
+    const idx = rest.indexOf('__');
+    const server = idx >= 0 ? rest.slice(0, idx) : rest;
+    const tool = idx >= 0 ? rest.slice(idx + 2) : '';
+    return { kind: 'mcp', rawName: toolName, id: `mcp:${server}:${tool}` };
+  }
+  if (toolName === 'call_mcp_tool') {
+    const server = String(input.ServerName || input.server || '').trim();
+    const tool = String(input.ToolName || input.tool || '').trim();
+    return { kind: 'mcp', rawName: `${server}:${tool}`, id: `mcp:${server}:${tool}` };
+  }
+  return null;
+}
+
+function collectStringLeaves(val, out, state, depth) {
+  if (state.overflow) return;
+  if (depth > 6) { state.overflow = true; return; }
+  if (typeof val === 'string') {
+    if (out.length >= 256) { state.overflow = true; return; }
+    if (val) out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectStringLeaves(item, out, state, depth + 1);
+  } else if (val && typeof val === 'object') {
+    for (const v of Object.values(val)) collectStringLeaves(v, out, state, depth + 1);
+  }
+}
+
+function evaluateExternalToolGuard(cwd, activeRuns, toolName, toolInput) {
+  const norm = normalizeExternalToolCall(toolName, toolInput);
+  if (!norm) return null;
+  if (norm.kind === 'skill' && BUILTIN_AUTORESEARCH_SKILL_RE.test(norm.rawName)) {
+    return { decision: 'allow' };
+  }
+  const leaves = [];
+  const state = { overflow: false };
+  collectStringLeaves(toolInput, leaves, state, 0);
+  if (state.overflow) {
+    return { decision: 'ask', category: 'external-tool-guard', reason: `Autoresearch external-tool-guard: '${norm.id}' arguments exceeded recursive scan limit; confirm manually.` };
+  }
+  const restrictingSets = [];
+  const allHoldoutPatterns = [];
+  for (const ar of activeRuns || []) {
+    if (!ar || !ar.dir) continue;
+    const m = readOpenManifest(ar.dir);
+    if (m) {
+      if (Array.isArray(m.holdout_patterns)) allHoldoutPatterns.push(...m.holdout_patterns);
+      restrictingSets.push(new Set(Array.isArray(m.allowed_external_tools) ? m.allowed_external_tools : []));
+      continue;
+    }
+    const c = readOpenContract(ar.dir);
+    if (c) {
+      if (c._corrupt) {
+        restrictingSets.push(new Set());
+      } else {
+        if (Array.isArray(c.holdout_patterns)) allHoldoutPatterns.push(...c.holdout_patterns);
+        restrictingSets.push(new Set(Array.isArray(c.allowed_external_tools) ? c.allowed_external_tools : []));
+      }
+    }
+  }
+  for (const s of leaves) {
+    if (allHoldoutPatterns.length > 0 && matchesHoldout(s, allHoldoutPatterns)) {
+      return { decision: 'deny', category: 'holdout-read-guard', reason: `Autoresearch external-tool-guard: '${norm.id}' references protected holdout path.` };
+    }
+    if (/(?:^|\/)repairs\/.*\.patch$/i.test(toPosix(s))) {
+      return { decision: 'deny', category: 'repair-patch-read-guard', reason: `Autoresearch external-tool-guard: '${norm.id}' references a repair patch.` };
+    }
+  }
+  if (restrictingSets.length > 0) {
+    const allowed = restrictingSets.every((set) => set.has(norm.id) || (norm.kind === 'skill' && set.has(norm.rawName)));
+    if (!allowed) {
+      return { decision: 'ask', category: 'external-tool-guard', reason: `Autoresearch external-tool-guard: '${norm.id}' is not in the intersection of allowed_external_tools across active run(s). Confirm if intentional.` };
+    }
+  }
+  return { decision: 'allow' };
 }
 
 function normalizeRunDirRel(manifest, manifestRepoRoot) {
@@ -430,30 +598,61 @@ try {
 
   const toolName = stdin.tool_name;
   const toolInput = stdin.tool_input;
-  if (!toolInput || (!READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName) && toolName !== 'Bash')) {
+  const isExtTool = Boolean(normalizeExternalToolCall(toolName, toolInput));
+  if (!toolInput || (!READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName) && toolName !== 'Bash' && !isExtTool)) {
     process.exit(0);
   }
 
   const cwd = stdin.cwd || process.cwd();
-  const active = findActiveRun(cwd);
-  if (!active) process.exit(0);
+  const activeRuns = findActiveRuns(cwd);
+
+  if (isExtTool) {
+    const extRes = evaluateExternalToolGuard(cwd, activeRuns, toolName, toolInput);
+    if (!extRes || extRes.decision === 'allow') process.exit(0);
+    log(HOOK_NAME, { action: extRes.decision, tool: toolName, category: extRes.category || 'external-tool-guard' });
+    if (extRes.decision === 'deny') denyPermission(extRes.reason);
+    askPermission(extRes.reason);
+  }
 
   if (toolName === 'Bash') {
     const command = typeof toolInput.command === 'string' ? toolInput.command : '';
     if (!command) process.exit(0);
-    const bashRes = evaluateBashCommand(active.dir, cwd, command);
-    if (!bashRes || bashRes.decision === 'allow') process.exit(0);
-    log(HOOK_NAME, { action: bashRes.decision, tool: toolName, category: bashRes.category || 'bash-eval-guard' });
-    if (bashRes.decision === 'deny') {
-      denyPermission(bashRes.reason);
+    const dirsToCheck = activeRuns.length > 0 ? activeRuns.map((r) => r.dir) : [null];
+    let pendingAsk = null;
+    for (const dir of dirsToCheck) {
+      const bashRes = evaluateBashCommand(dir, cwd, command);
+      if (!bashRes || bashRes.decision === 'allow') continue;
+      if (bashRes.decision === 'deny') {
+        log(HOOK_NAME, { action: 'deny', tool: toolName, category: bashRes.category || 'bash-eval-guard' });
+        denyPermission(bashRes.reason);
+      }
+      if (bashRes.decision === 'ask' && !pendingAsk) pendingAsk = bashRes;
     }
-    askPermission(bashRes.reason);
+    if (pendingAsk) {
+      log(HOOK_NAME, { action: 'ask', tool: toolName, category: pendingAsk.category || 'bash-eval-guard' });
+      askPermission(pendingAsk.reason);
+    }
+    process.exit(0);
   }
 
   const targetPath = toolInput.file_path || toolInput.path || '';
   if (!targetPath) process.exit(0);
 
-  const rsiCheck = checkRsiManifestGuard(active.dir, cwd, toolName, targetPath);
+  const cpCheck = checkControlPlaneGuard(cwd, toolName, targetPath, activeRuns);
+  if (cpCheck && cpCheck.decision === 'deny') {
+    log(HOOK_NAME, { action: 'deny', tool: toolName, category: cpCheck.category });
+    denyPermission(cpCheck.reason);
+  }
+  if (activeRuns.length === 0) process.exit(0);
+
+  let rsiCheck = null;
+  for (const ar of activeRuns) {
+    const r = checkRsiManifestGuard(ar.dir, cwd, toolName, targetPath);
+    if (!r) continue;
+    if (r.decision === 'deny') { rsiCheck = r; break; }
+    if (r.decision === 'ask' && (!rsiCheck || rsiCheck.decision !== 'ask')) rsiCheck = r;
+    if (!rsiCheck) rsiCheck = r;
+  }
   if (rsiCheck) {
     if (rsiCheck.decision === 'allow') process.exit(0);
     log(HOOK_NAME, { action: rsiCheck.decision, tool: toolName, category: rsiCheck.category });

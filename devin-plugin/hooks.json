@@ -34,6 +34,16 @@
           "timeout": 10
         }
       ]
+    },
+    {
+      "matcher": "^(Skill|skill|call_mcp_tool|mcp__.+)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash \"./hooks/node-hook-runner.sh\" \"./hooks/eval-guard.cjs\"",
+          "timeout": 10
+        }
+      ]
     }
   ],
   "UserPromptSubmit": [

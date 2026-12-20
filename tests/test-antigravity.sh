@@ -1062,6 +1062,23 @@ assert_contains '"deny"' "$AGY_W3_P" "Wave 3: antigravity denies write to probes
 assert_contains '"deny"' "$AGY_W3_PF" "Wave 3: antigravity denies write to pareto-frontier.json"
 assert_contains '"ask"' "$AGY_W3_PR" "Wave 3: antigravity asks on pareto promote"
 
+AGY_P2=$(mktemp -d)
+AGY_P2_ZERO=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P2\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$AGY_P2/autoresearch/external-caps-policy.json\"}}}" "$AGY_P2")
+mkdir -p "$AGY_P2/autoresearch/rsi-old" "$AGY_P2/autoresearch/staged-new"
+printf '2026-12-20T00:00:00Z\n' > "$AGY_P2/autoresearch/rsi-old/.ar-active"
+printf '{"repo_root":"%s","run_dir":"autoresearch/rsi-old","status":"active","scope":["src/**"],"holdout_patterns":["secret_h/**"],"allowed_external_tools":["skill:shared"]}\n' "$AGY_P2" > "$AGY_P2/autoresearch/rsi-old/rsi-manifest.json"
+printf '{"schema_version":"1.0","status":"active","split_mode":"none","holdout_patterns":[],"allowed_external_tools":["skill:shared"]}\n' > "$AGY_P2/autoresearch/staged-new/outcome-contract.json"
+AGY_P2_SH=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P2\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"$AGY_P2/secret_h/a.json\"}}}" "$AGY_P2")
+AGY_P2_MCP=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P2\",\"toolCall\":{\"name\":\"call_mcp_tool\",\"args\":{\"ServerName\":\"srv\",\"ToolName\":\"t\"}}}" "$AGY_P2")
+AGY_P2_BI=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P2\",\"toolCall\":{\"name\":\"Skill\",\"args\":{\"skill\":\"autoresearch:discover\"}}}" "$AGY_P2")
+AGY_P2_RP=$(run_hook eval-guard.cjs "{\"cwd\":\"$AGY_P2\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"node \\\"$REPO_ROOT/scripts/route-planner.mjs\\\" state-update --run-dir autoresearch/staged-new --predicate \\\"git push origin main\\\"\"}}}" "$AGY_P2")
+assert_contains '"deny"' "$AGY_P2_ZERO" "Phase 2B: antigravity denies zero-active external-caps-policy.json"
+assert_contains '"deny"' "$AGY_P2_SH" "Phase 2B: antigravity prevents staged-* from shadowing rsi-* holdout"
+assert_contains '"ask"' "$AGY_P2_MCP" "Phase 2B: antigravity asks on unauthorized call_mcp_tool"
+assert_contains '"allow"' "$AGY_P2_BI" "Phase 2B: antigravity allows builtin autoresearch:discover Skill"
+assert_contains '"deny"' "$AGY_P2_RP" "Phase 2B: antigravity denies route-planner external-write predicate"
+rm -rf "$AGY_P2"
+
 grep -q 'full denominator' "$SKILL_DIR/discover.md" \
   && grep -q 'holdout record' "$SKILL_DIR/discover.md" \
   && grep -q 'closeout-check' "$SKILL_DIR/discover.md" \

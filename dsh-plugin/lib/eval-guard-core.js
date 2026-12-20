@@ -34,6 +34,11 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'guard-margins.jsonl',
   'guard-margin-drift.json',
   'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json',
 ]);
 
 const CONTROL_PLANE_FILES = new Set([
@@ -58,6 +63,11 @@ const CONTROL_PLANE_FILES = new Set([
   'guard-margins.jsonl',
   'guard-margin-drift.json',
   'pareto-frontier.json',
+  'outcome-contract.json',
+  'eval-audit.json',
+  'route-plan.json',
+  'orchestrator-state.json',
+  'external-caps-policy.json',
 ]);
 
 function isProbeResultRel(rel) {
@@ -1028,6 +1038,7 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
     if (
       f !== '.ar-active' &&
       f !== 'orchestrator-state.json' &&
+      f !== 'swarm-state.json' &&
       !f.endsWith('-results.tsv') &&
       !f.endsWith('.tsv')
     ) {
@@ -1041,43 +1052,74 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
       continue;
     }
     if (now - fstat.mtimeMs > maxAge) continue;
+    if (f === 'swarm-state.json') {
+      try {
+        const swarm = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (!swarm || swarm.status !== 'active') continue;
+      } catch {
+        continue;
+      }
+    }
     if (fstat.mtimeMs > dirLatest) dirLatest = fstat.mtimeMs;
     if (f === 'orchestrator-state.json') stateFile = fp;
     if (f.endsWith('.tsv')) tsvFile = fp;
   }
 
-  if (dirLatest <= 0) return null;
-  return { dir: subdir, stateFile, tsvFile, mtime: dirLatest, isWorktree };
+  let contractState = null;
+  let contractMtime = 0;
+  const manifestPath = path.join(subdir, 'rsi-manifest.json');
+  const contractPath = path.join(subdir, 'outcome-contract.json');
+  if (!fs.existsSync(manifestPath) && fs.existsSync(contractPath)) {
+    try {
+      contractMtime = fs.statSync(contractPath).mtimeMs || now;
+      const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+      if (c && c.status !== 'closed') contractState = 'open';
+    } catch {
+      contractState = 'corrupt';
+      contractMtime = contractMtime || now;
+    }
+  }
+
+  if (dirLatest <= 0 && !contractState) return null;
+  return {
+    dir: subdir,
+    stateFile,
+    tsvFile,
+    mtime: dirLatest || contractMtime || now,
+    isWorktree,
+    ...(contractState ? { contractState } : {}),
+  };
 }
 
-export function findActiveRun(cwd, ttlMs) {
-  if (process.env.AR_ACTIVE === '1') {
-    return { dir: path.join(cwd, 'autoresearch'), stateFile: null, tsvFile: null };
-  }
+export function findActiveRuns(cwd, ttlMs) {
   const maxAge =
     typeof ttlMs === 'number'
       ? ttlMs
       : Number(process.env.AR_ACTIVE_TTL_MS || 2 * 60 * 60 * 1000);
   const now = Date.now();
 
-  let best = null;
-  let bestMtime = 0;
+  const runs = [];
   const seenDirs = new Set();
+
+  if (process.env.AR_ACTIVE === '1') {
+    const arDir = path.join(cwd, 'autoresearch');
+    seenDirs.add(realpathSafe(arDir));
+    runs.push({ dir: arDir, stateFile: null, tsvFile: null, mtime: now });
+  }
 
   const consider = (cand) => {
     if (!cand) return;
     const key = realpathSafe(cand.dir);
     if (seenDirs.has(key)) return;
     seenDirs.add(key);
-    if (cand.mtime > bestMtime) {
-      bestMtime = cand.mtime;
-      best = {
-        dir: cand.dir,
-        stateFile: cand.stateFile,
-        tsvFile: cand.tsvFile,
-        ...(cand.isWorktree ? { isWorktree: true } : {}),
-      };
-    }
+    runs.push({
+      dir: cand.dir,
+      stateFile: cand.stateFile,
+      tsvFile: cand.tsvFile,
+      mtime: cand.mtime || 0,
+      ...(cand.isWorktree ? { isWorktree: true } : {}),
+      ...(cand.contractState ? { contractState: cand.contractState } : {}),
+    });
   };
 
   const scanArDir = (arDir, markAsWorktree) => {
@@ -1117,7 +1159,13 @@ export function findActiveRun(cwd, ttlMs) {
     }
   }
 
-  return best;
+  runs.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  return runs;
+}
+
+export function findActiveRun(cwd, ttlMs) {
+  const runs = findActiveRuns(cwd, ttlMs);
+  return runs[0] || null;
 }
 
 export function extractApplyPatchPaths(patchText) {
@@ -1222,7 +1270,25 @@ function isInsideDir(absTarget, absRoot) {
   return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
+const ALL_RUN_DIR_RE = /^autoresearch\/[^/]+\//;
+const BUILTIN_AUTORESEARCH_SKILL_RE = /^(autoresearch:)?autoresearch(:|$)/i;
+
+function readOpenContract(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
+  const contractPath = path.join(activeDir, 'outcome-contract.json');
+  if (!fs.existsSync(contractPath)) return null;
+  try {
+    const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return { _corrupt: true };
+    if (c.status === 'closed') return null;
+    return c;
+  } catch {
+    return { _corrupt: true };
+  }
+}
+
 function readOpenManifest(activeDir) {
+  if (!activeDir || typeof activeDir !== 'string') return null;
   const manifestPath = path.join(activeDir, 'rsi-manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
   let manifest;
@@ -1235,6 +1301,145 @@ function readOpenManifest(activeDir) {
     return null;
   }
   return manifest;
+}
+
+function checkControlPlaneGuard(cwd, mode, targetPath, activeRuns) {
+  const isRead = mode === 'read';
+  const isWrite = mode === 'write';
+  if (!isRead && !isWrite) return null;
+  const wtCtx = resolveGitWorktreeContext(cwd);
+  const roots = [realpathSafe(cwd)];
+  if (wtCtx && wtCtx.originRepoRoot && !roots.includes(wtCtx.originRepoRoot)) roots.push(wtCtx.originRepoRoot);
+  if (wtCtx && wtCtx.worktreeRoot && !roots.includes(wtCtx.worktreeRoot)) roots.push(wtCtx.worktreeRoot);
+  const absTarget = path.isAbsolute(targetPath)
+    ? realpathSafe(targetPath)
+    : realpathSafe(path.resolve(cwd, targetPath));
+  if (isWrite) {
+    for (const rootDir of roots) {
+      if (!isInsideDir(absTarget, rootDir)) continue;
+      const rel = toPosix(path.relative(rootDir, absTarget));
+      if (rel === 'autoresearch/external-caps-policy.json') {
+        return { decision: 'deny', reason: "Autoresearch control-plane guard: 'autoresearch/external-caps-policy.json' is user-owned and read-only to agents." };
+      }
+      if (rel === 'autoresearch/holdout-ledger.json') {
+        return { decision: 'deny', reason: "Autoresearch control-plane guard: 'autoresearch/holdout-ledger.json' is managed exclusively by rsi-gate.mjs." };
+      }
+      if (rel === 'autoresearch/sim' || rel.startsWith('autoresearch/sim/')) {
+        return { decision: 'deny', reason: `Autoresearch SIM-guard: '${rel}' is managed exclusively by 'rsi-gate.mjs sim publish'.` };
+      }
+      if (rel === 'autoresearch/LEARNINGS.utility.json' || /^autoresearch\/LEARNINGS\.utility\.json\.tmp\./.test(rel)) {
+        return { decision: 'deny', reason: `Autoresearch control-plane guard: '${rel}' is managed exclusively by 'learnings.mjs'.` };
+      }
+      const m = rel.match(ALL_RUN_DIR_RE);
+      if (m) {
+        const base = path.posix.basename(rel);
+        const sibRel = rel.slice(m[0].length);
+        if (SIBLING_CLI_CONTROL_FILES.has(base) || isRepairDirRel(sibRel) || isProbeResultRel(sibRel)) {
+          return { decision: 'deny', reason: `Autoresearch RSI control-plane guard: '${rel}' is managed exclusively by rsi-gate.mjs / swarm-ctl.mjs / route-planner.mjs and cannot be hand-edited.` };
+        }
+      }
+    }
+  }
+  if (isRead && Array.isArray(activeRuns) && activeRuns.length > 0) {
+    for (const ar of activeRuns) {
+      if (!ar || !ar.dir) continue;
+      const c = readOpenContract(ar.dir);
+      if (!c || c._corrupt) continue;
+      for (const rootDir of roots) {
+        if (!isInsideDir(absTarget, rootDir)) continue;
+        const rel = toPosix(path.relative(rootDir, absTarget));
+        if (matchesHoldout(rel, c.holdout_patterns) || (c.split_mode === 'splits' && isProtectedEvalPath(rel))) {
+          return { decision: 'deny', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeExternalToolCall(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const rawName = String(input.skill || input.name || '').trim();
+    return { kind: 'skill', rawName, id: `skill:${rawName}` };
+  }
+  if (typeof toolName === 'string' && toolName.startsWith('mcp__')) {
+    const rest = toolName.slice('mcp__'.length);
+    const idx = rest.indexOf('__');
+    const server = idx >= 0 ? rest.slice(0, idx) : rest;
+    const tool = idx >= 0 ? rest.slice(idx + 2) : '';
+    return { kind: 'mcp', rawName: toolName, id: `mcp:${server}:${tool}` };
+  }
+  if (toolName === 'call_mcp_tool') {
+    const server = String(input.ServerName || input.server || '').trim();
+    const tool = String(input.ToolName || input.tool || '').trim();
+    return { kind: 'mcp', rawName: `${server}:${tool}`, id: `mcp:${server}:${tool}` };
+  }
+  return null;
+}
+
+function collectStringLeaves(val, out, state, depth) {
+  if (state.overflow) return;
+  if (depth > 6) { state.overflow = true; return; }
+  if (typeof val === 'string') {
+    if (out.length >= 256) { state.overflow = true; return; }
+    if (val) out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectStringLeaves(item, out, state, depth + 1);
+  } else if (val && typeof val === 'object') {
+    for (const v of Object.values(val)) collectStringLeaves(v, out, state, depth + 1);
+  }
+}
+
+function evaluateExternalToolGuard(cwd, activeRuns, toolName, toolInput) {
+  const norm = normalizeExternalToolCall(toolName, toolInput);
+  if (!norm) return null;
+  if (norm.kind === 'skill' && BUILTIN_AUTORESEARCH_SKILL_RE.test(norm.rawName)) {
+    return { decision: 'allow' };
+  }
+  const leaves = [];
+  const state = { overflow: false };
+  collectStringLeaves(toolInput, leaves, state, 0);
+  if (state.overflow) {
+    return { decision: 'ask', reason: `Autoresearch external-tool-guard: '${norm.id}' arguments exceeded recursive scan limit; confirm manually.` };
+  }
+  const restrictingSets = [];
+  const allHoldoutPatterns = [];
+  for (const ar of activeRuns || []) {
+    if (!ar || !ar.dir) continue;
+    const m = readOpenManifest(ar.dir);
+    if (m) {
+      if (Array.isArray(m.holdout_patterns)) allHoldoutPatterns.push(...m.holdout_patterns);
+      restrictingSets.push(new Set(Array.isArray(m.allowed_external_tools) ? m.allowed_external_tools : []));
+      continue;
+    }
+    const c = readOpenContract(ar.dir);
+    if (c) {
+      if (c._corrupt) {
+        restrictingSets.push(new Set());
+      } else {
+        if (Array.isArray(c.holdout_patterns)) allHoldoutPatterns.push(...c.holdout_patterns);
+        restrictingSets.push(new Set(Array.isArray(c.allowed_external_tools) ? c.allowed_external_tools : []));
+      }
+    }
+  }
+  for (const s of leaves) {
+    if (allHoldoutPatterns.length > 0 && matchesHoldout(s, allHoldoutPatterns)) {
+      return { decision: 'deny', reason: `Autoresearch external-tool-guard: '${norm.id}' references protected holdout path.` };
+    }
+    if (/(?:^|\/)repairs\/.*\.patch$/i.test(toPosix(s))) {
+      return { decision: 'deny', reason: `Autoresearch external-tool-guard: '${norm.id}' references a repair patch.` };
+    }
+  }
+  if (restrictingSets.length > 0) {
+    const allowed = restrictingSets.every((set) => set.has(norm.id) || (norm.kind === 'skill' && set.has(norm.rawName)));
+    if (!allowed) {
+      return { decision: 'ask', reason: `Autoresearch external-tool-guard: '${norm.id}' is not in the intersection of allowed_external_tools across active run(s). Confirm if intentional.` };
+    }
+  }
+  return { decision: 'allow' };
 }
 
 function normalizeRunDirRel(manifest, repoRoot) {
@@ -1925,6 +2130,23 @@ function positionalArgs(args, optionsWithValue = new Set()) {
   return result;
 }
 
+function hasStrictTruthyFlag(args, name) {
+  const exact = `--${name}`;
+  const prefix = `--${name}=`;
+  let val = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === exact) {
+      val = true;
+    } else if (a.startsWith(prefix)) {
+      const raw = a.slice(prefix.length).trim().toLowerCase();
+      val = raw === 'true' || raw === '1';
+    }
+  }
+  return val;
+}
+
 function hasPrivilegedRsiSubcommand(pos) {
   if (!Array.isArray(pos) || pos.length === 0) return false;
   if (pos.includes('sync-incumbent')) return true;
@@ -1932,6 +2154,19 @@ function hasPrivilegedRsiSubcommand(pos) {
   if (amendIdx !== -1 && pos.indexOf('apply', amendIdx + 1) !== -1) return true;
   const paretoIdx = pos.indexOf('pareto');
   if (paretoIdx !== -1 && pos[paretoIdx + 1] === 'promote') return true;
+  const contractIdx = pos.indexOf('contract');
+  if (contractIdx !== -1 && (pos[contractIdx + 1] === 'amend' || pos[contractIdx + 1] === 'amend-tools')) return true;
+  return false;
+}
+
+function hasPrivilegedRsiFlag(cliName, subcommand, cliArgs) {
+  if (!Array.isArray(cliArgs) || cliArgs.length === 0) return false;
+  if (cliName === 'rsi-gate.mjs') {
+    if (hasStrictTruthyFlag(cliArgs, 'ack-eval-audit-bypass')) return true;
+    if ((subcommand === 'finalize' || (subcommand === 'sim' && cliArgs[1] === 'publish')) && hasStrictTruthyFlag(cliArgs, 'force')) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -2338,7 +2573,7 @@ function handleGitDsh(activeDir, cwd, words, manifest, ctx = {}) {
 }
 
 const DSH_CORE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DSH_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs'];
+const DSH_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs'];
 const DSH_CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
@@ -2346,7 +2581,7 @@ const DSH_CLI_BOOLEAN_FLAGS = {
     'ack-degraded-holdout',
     'record-round', 'record-simplify', 'include-stone-digest', 'shared-resource',
     'all', 'all-superseded', 'force-primary-only', 'force-order',
-    'bootstrap-ci', 'eval-audit', 'summary', 'pretty', 'help',
+    'bootstrap-ci', 'eval-audit', 'ack-eval-audit-bypass', 'summary', 'pretty', 'help',
   ]),
   'swarm-ctl.mjs': new Set([
     'shared-resource', 'require-pre-reg', 'force', 'slim', 'summary', 'pretty', 'help',
@@ -2357,6 +2592,9 @@ const DSH_CLI_BOOLEAN_FLAGS = {
   ]),
   'fork-select.mjs': new Set([
     'shared-resource', 'help',
+  ]),
+  'route-planner.mjs': new Set([
+    'pretty', 'help', 'dry-run',
   ]),
 };
 let dshCanonicalCliRegistry = null;
@@ -2448,7 +2686,7 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
   const results = [];
   const boolFlags = DSH_CLI_BOOLEAN_FLAGS[cliName] || new Set();
   const subcommand = cliArgs[0] && !cliArgs[0].startsWith('-') ? cliArgs[0] : '';
-  const hasForce = cliArgs.includes('--force');
+  const hasForce = hasStrictTruthyFlag(cliArgs, 'force');
   const positional = [];
   let endOfOpts = false;
 
@@ -2471,17 +2709,19 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
         } else if (flagName === 'cmd' && subcommand === 'probe' && val) {
           results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
         } else if (
-          subcommand === 'eval-audit' &&
+          (subcommand === 'eval-audit' || subcommand === 'init') &&
           (flagName === 'verify' || flagName === 'confirm' || flagName === 'guard' || flagName === 'smoke-cmd') &&
           val
         ) {
           results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
         } else if (
-          subcommand === 'eval-audit' &&
-          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split') &&
+          (subcommand === 'eval-audit' || subcommand === 'init') &&
+          (flagName === 'dev-split' || flagName === 'confirm-split' || flagName === 'holdout-split' || flagName === 'outcome-contract') &&
           val
         ) {
           results.push(checkBashRead(activeDir, cwd, val));
+        } else if (subcommand === 'eval-audit' && flagName === 'run-dir' && val) {
+          results.push(checkBashWrite(activeDir, cwd, val));
         } else if (flagName === 'holdout-cmd' && val) {
           if (
             subcommand === 'finalize' &&
@@ -2499,6 +2739,20 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
         }
       } else if (cliName === 'fork-select.mjs' && flagName === 'guided-history') {
         results.push(checkBashRead(activeDir, cwd, val));
+      } else if (cliName === 'route-planner.mjs') {
+        if (flagName === 'predicate' && val) {
+          results.push(evaluateBashCommand(activeDir, cwd, val, aliasDepth + 1));
+          if (/\bgit\s+(?:-[^\s]+\s+)*push\b|\bgh\s+pr\s+merge\b|\b(?:npm|yarn|pnpm)\s+publish\b|\btwine\s+upload\b|\bcurl\b[^;&|]*(?:(?:-X|--request)\s*(?:['"]?)(?:POST|PUT|PATCH|DELETE)\b|--data(?:-[a-z]+)?(?:\s|=)|(?:^|\s)-d(?:\s|=))|\bwget\b[^;&|]*--post-(?:data|file)\b/i.test(val)) {
+            results.push({
+              decision: 'deny',
+              reason: 'Autoresearch route-planner guard: --predicate cannot contain external write/publish commands.',
+            });
+          }
+        } else if (flagName === 'manifest' && val) {
+          results.push(checkBashRead(activeDir, cwd, val));
+        } else if (flagName === 'run-dir' && val) {
+          results.push(checkBashWrite(activeDir, cwd, val));
+        }
       }
       continue;
     }
@@ -2542,10 +2796,10 @@ function handleDshCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, alias
     }
   }
 
-  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && hasPrivilegedRsiSubcommand(positional)) {
+  if ((cliName === 'rsi-gate.mjs' || cliName === 'swarm-ctl.mjs') && (hasPrivilegedRsiSubcommand(positional) || hasPrivilegedRsiFlag(cliName, subcommand, cliArgs))) {
     results.push({
       decision: 'ask',
-      reason: "Autoresearch RSI eval-guard: 'amend apply' / 'sync-incumbent' modifies locked evaluator baselines and requires operator confirmation.",
+      reason: "Autoresearch RSI eval-guard: privileged RSI subcommand/flag ('amend apply', 'contract amend*', 'pareto promote', 'sync-incumbent', '--ack-eval-audit-bypass', or 'finalize/sim publish --force') requires operator confirmation.",
     });
   }
 
@@ -2752,30 +3006,36 @@ export function evaluateToolCall({ toolName, args = {}, cwd = process.cwd() } = 
     }
 
     const effectiveCwd = nonEmptyString(cwd) || process.cwd();
-    const active = findActiveRun(effectiveCwd);
-    if (!active) {
-      return { decision: 'allow' };
-    }
-
+    const activeRuns = findActiveRuns(effectiveCwd);
     const input = args && typeof args === 'object' ? args : {};
+
+    const extRes = evaluateExternalToolGuard(effectiveCwd, activeRuns, toolName, input);
+    if (extRes) return extRes;
+
+    const evalPathAcrossRuns = (mode, targetPath) => {
+      const cpCheck = checkControlPlaneGuard(effectiveCwd, mode, targetPath, activeRuns);
+      if (cpCheck && cpCheck.decision === 'deny') return cpCheck;
+      if (activeRuns.length === 0) return { decision: 'allow' };
+      return worstDecision(activeRuns.map((ar) => evaluatePath(ar.dir, effectiveCwd, mode, targetPath)));
+    };
 
     if (READ_TOOLS.has(toolName)) {
       const targetPath = nonEmptyString(input.file_path) || nonEmptyString(input.path);
       if (!targetPath) return { decision: 'allow' };
-      return evaluatePath(active.dir, effectiveCwd, 'read', targetPath);
+      return evalPathAcrossRuns('read', targetPath);
     }
 
     if (WRITE_TOOLS.has(toolName)) {
       const targetPath = nonEmptyString(input.file_path) || nonEmptyString(input.path);
       if (!targetPath) return { decision: 'allow' };
-      return evaluatePath(active.dir, effectiveCwd, 'write', targetPath);
+      return evalPathAcrossRuns('write', targetPath);
     }
 
     if (toolName === 'str_replace_editor') {
       const targetPath = nonEmptyString(input.path) || nonEmptyString(input.file_path);
       if (!targetPath) return { decision: 'allow' };
       const mode = input.command === 'view' ? 'read' : 'write';
-      return evaluatePath(active.dir, effectiveCwd, mode, targetPath);
+      return evalPathAcrossRuns(mode, targetPath);
     }
 
     if (toolName === 'apply_patch') {
@@ -2787,13 +3047,14 @@ export function evaluateToolCall({ toolName, args = {}, cwd = process.cwd() } = 
             : '';
       const paths = extractApplyPatchPaths(patchText);
       if (paths.length === 0) return { decision: 'allow' };
-      return worstDecision(paths.map((p) => evaluatePath(active.dir, effectiveCwd, 'write', p)));
+      return worstDecision(paths.map((p) => evalPathAcrossRuns('write', p)));
     }
 
     if (toolName === 'bash') {
       const command = typeof input.command === 'string' ? input.command : '';
       if (!command.trim()) return { decision: 'allow' };
-      return evaluateBashCommand(active.dir, effectiveCwd, command);
+      const dirsToCheck = activeRuns.length > 0 ? activeRuns.map((r) => r.dir) : [null];
+      return worstDecision(dirsToCheck.map((d) => evaluateBashCommand(d, effectiveCwd, command)));
     }
 
     return { decision: 'allow' };

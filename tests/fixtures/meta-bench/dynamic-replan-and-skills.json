@@ -1,0 +1,10 @@
+{
+  "name": "dynamic-replan-and-skills",
+  "description": "Verifies canonical route-planner.mjs DAG planning, replan loop limits, external-write predicate blocking, multi-run anti-shadowing, and zero-active-run control-plane protection.",
+  "expected": {
+    "max_replans": 3,
+    "external_write_blocked": true,
+    "multi_run_shadow_blocked": true,
+    "zero_active_policy_write_blocked": true
+  }
+}

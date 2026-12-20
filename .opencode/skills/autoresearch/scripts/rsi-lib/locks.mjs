@@ -27,17 +27,42 @@ export function toPosix(p) {
     .replace(/\/+$/, '');
 }
 
-export function sha256File(absPath) {
+export function canonicalJson(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map((v) => canonicalJson(v)).join(',') + ']';
+  const keys = Object.keys(val).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(val[k])).join(',') + '}';
+}
+
+export function sha256FileChunked(absPath, chunkBytes = 65536) {
+  let fd = null;
   try {
     if (!fs.existsSync(absPath)) return null;
     const st = fs.statSync(absPath);
     if (!st.isFile()) return null;
     const hash = crypto.createHash('sha256');
-    hash.update(fs.readFileSync(absPath));
+    const size = Math.max(4096, Number(chunkBytes) || 65536);
+    const buf = Buffer.allocUnsafe(size);
+    fd = fs.openSync(absPath, 'r');
+    let pos = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, size, pos);
+      if (bytesRead <= 0) break;
+      hash.update(bytesRead === size ? buf : buf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
     return hash.digest('hex');
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
   }
+}
+
+export function sha256File(absPath) {
+  return sha256FileChunked(absPath);
 }
 
 export function sha256NullableFile(absPath) {
@@ -56,6 +81,20 @@ export function manifestLockPathForRun(runDirAbs) {
 
 export function repairLockPathForRun(runDirAbs) {
   return path.join(runDirAbs, '.repair.lock');
+}
+
+// Global lock order (never acquire out of order):
+//   .repair.lock -> .manifest.lock -> outcome-contract.json.lock -> eval-audit.json.lock -> stage-ledger.json.lock
+export function contractLockPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'outcome-contract.json.lock');
+}
+
+export function evalAuditLockPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'eval-audit.json.lock');
+}
+
+export function stageLedgerLockPathForRun(runDirAbs) {
+  return path.join(runDirAbs, 'stage-ledger.json.lock');
 }
 
 export function isPidAliveSameHost(pid) {
