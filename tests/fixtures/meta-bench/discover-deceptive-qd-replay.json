@@ -1,0 +1,4 @@
+{
+  "name": "discover-deceptive-qd-replay",
+  "description": "Offline zero-LLM replay verifying higher/lower direction symmetry, 1500-item stdout JSON parse-before-truncate, Champion-Monotonic qd_archive (BLOCK-E + S1), Tier-3 safeComp fallback, exact 0-trigger vs aggregate-neutral anomaly surprise, AdaEvolve Cold->Hot shift without widening deadlock, and Wave-2 Path-A confirm promotion."
+}

@@ -80,12 +80,23 @@ function isClosedRsiDir(subdir) {
   if (fs.existsSync(contractPath)) {
     try {
       const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
-      if (!c || c.status !== 'closed') return false;
+      if (!c || typeof c !== 'object' || Array.isArray(c) || c.status !== 'closed') return false;
     } catch {
       return false;
     }
   }
   if (!fs.existsSync(path.join(subdir, '.ar-active'))) {
+    const discPath = path.join(subdir, 'discovery-state.json');
+    if (fs.existsSync(discPath)) {
+      try {
+        const d = JSON.parse(fs.readFileSync(discPath, 'utf8'));
+        if (d && typeof d === 'object' && !Array.isArray(d) && (String(d.status || '').toLowerCase() === 'closed' || Boolean(d.closed_at))) {
+          return true;
+        }
+      } catch {
+        // ignore malformed discovery-state
+      }
+    }
     const handoffPath = path.join(subdir, 'handoff.json');
     if (fs.existsSync(handoffPath)) {
       try {
@@ -160,7 +171,8 @@ function scanCandidateDir(subdir, now, maxAge, isWorktree = false) {
     try {
       contractMtime = fs.statSync(contractPath).mtimeMs || now;
       const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
-      if (c && c.status !== 'closed') contractState = 'open';
+      if (!c || typeof c !== 'object' || Array.isArray(c)) contractState = 'corrupt';
+      else if (c.status !== 'closed') contractState = 'open';
     } catch {
       contractState = 'corrupt';
       contractMtime = contractMtime || now;

@@ -52,7 +52,7 @@ When `swarm-ctl.mjs discard-local` / `status` emits `pivot_recommended: true` (`
 
 1. **Halt repetitive tuning immediately** (`swarm-ctl.mjs close --reason pivot_scope` or pause).
 2. Summarize the shared failure mechanisms across `probe-ledger.tsv` and `sim-memory.json` (why the current `Scope` or axes hit diminishing returns).
-3. Escalate back to **`autoresearch discover` (Phases 2–5)**:
+3. Escalate back to **`autoresearch discover` (Phases 2–5)** using Red Queen handoff (`node <skill_dir>/scripts/discover-ctl.mjs init --from-rsi-dir <rsi_dir> ...` — reads only safe metadata while `<rsi_dir>/rsi-manifest.json` is open, importing solved slices into `must_not_regress_slices[]` and rotating Phase 1 onto unsolved dev pockets):
    - Re-check `Oracle Headroom` and run targeted `search_web` / Wiki retrieval for cross-boundary alternatives (upstream data, features, architecture, or staged training).
    - Present the empirical failure evidence + proposed **expanded `Scope` / Staged Track** to the user via `ask_question` before crossing original `Scope` boundaries.
 

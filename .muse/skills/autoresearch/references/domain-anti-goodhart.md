@@ -33,11 +33,11 @@ Before trusting incumbent repo baseline metrics or launching optimization, run a
    - *Slicer Check*: Measure actual vs target portfolio weight deployment, daily turnover distribution, and bottom-quintile liquidity PnL share.
    - *Guard-Metric*: `turnover <= <threshold>; adv_participation_max <= <threshold>; avg_holding_days >= <threshold>`
 
-4. **Single-Regime or Outlier-Trade Concentration**
-   - *Trap*: Aggregate Sharpe/CAGR comes almost entirely from one bull market, one sector squeeze, or a few lucky outlier trades.
-   - *Enforcement*: Require positive performance across non-overlapping subperiods/regimes and bound tail drawdown and single-trade PnL concentration.
-   - *Slicer Check*: Slice annual/quarterly/regime PnL and inspect top-K trade PnL share before proposing thresholds.
-   - *Guard-Metric*: `oos_subperiod_min_sharpe >= <threshold>; max_drawdown >= <threshold>; confirm.max_drawdown >= <threshold>; top3_trade_pnl_share <= <threshold>`
+4. **Single-Regime, Outlier-Trade, or Single-Asset Concentration**
+   - *Trap*: Aggregate Sharpe/CAGR comes almost entirely from one bull market, one sector squeeze, a few lucky outlier trades, or a single secular-bull asset/instrument inside a multi-asset or satellite pool (e.g., 70%+ confirm-window PnL from one ETF/commodity).
+   - *Enforcement*: Require positive performance across non-overlapping subperiods/regimes, bound tail drawdown and single-trade PnL concentration, and run a **single-asset reversal counterfactual** (leave-one-out or sharp drawdown stress on the top-contributing asset) before promoting any multi-asset or satellite track.
+   - *Slicer Check*: Slice annual/quarterly/regime PnL, inspect top-K trade PnL share, and report **top-1 asset PnL share** (full period & confirm window) plus **peak single-asset weight** before proposing thresholds.
+   - *Guard-Metric*: `oos_subperiod_min_sharpe >= <threshold>; max_drawdown >= <threshold>; confirm.max_drawdown >= <threshold>; top3_trade_pnl_share <= <threshold>; top1_asset_pnl_share <= <threshold>; top1_asset_max_weight <= <threshold>`
 
 5. **Multiple-Testing & Thin-Sample Overfit**
    - *Trap*: Tuning dozens of thresholds or rules on sparse trades until a tiny sample looks heroic in-sample.

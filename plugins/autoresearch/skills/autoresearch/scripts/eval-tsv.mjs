@@ -967,6 +967,7 @@ function inspectRunDir(candidate) {
   }
 
   const manifestClosed = Boolean(manifest && (manifest.status === 'closed' || manifest.closed_at));
+  const discClosed = Boolean(disc && (String(disc.status || '').toLowerCase() === 'closed' || disc.closed_at));
   const manifestActive = Boolean(manifest && manifest.status === 'active' && !manifest.closed_at);
   const swarmActive = Boolean(swarmRes.data && swarmRes.data.status === 'active');
 
@@ -982,6 +983,8 @@ function inspectRunDir(candidate) {
     else if (['COMPLETE', 'SATURATED', 'BOUNDED', 'DRY_RUN'].includes(handoffStatus)) status = 'completed';
     else if (hasArActive || manifestActive || swarmActive) status = 'active';
     else status = handoffStatus.toLowerCase();
+  } else if (discClosed) {
+    status = 'closed';
   } else if (orch) {
     const tc = String(orch.terminal_choice || '').toUpperCase();
     if (tc === 'COMPLETE' || tc === 'CONVERGED') status = tc === 'CONVERGED' ? 'converged' : 'completed';
@@ -1071,6 +1074,8 @@ function inspectRunDir(candidate) {
     else if (handoff) {
       const target = handoff.recommended_executor || handoff.next_recommended_stage || 'track';
       nextAction = handoff.user_approved_launch ? `launch ${target}` : `approve & launch ${target}`;
+    } else if (discClosed) {
+      nextAction = 'review closed discovery';
     } else {
       nextAction = 'finish discovery & handoff';
     }

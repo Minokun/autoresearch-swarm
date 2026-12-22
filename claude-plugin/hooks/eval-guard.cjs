@@ -82,7 +82,9 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
-  'external-caps-policy.json'
+  'external-caps-policy.json',
+  'discovery-state.json',
+  'probe-ledger.tsv'
 ]);
 
 function isProbeResultRel(rel) {
@@ -256,16 +258,38 @@ function checkControlPlaneGuard(cwd, mode, targetPath, activeRuns) {
       }
     }
   }
-  if (isRead && Array.isArray(activeRuns) && activeRuns.length > 0) {
+  if (Array.isArray(activeRuns) && activeRuns.length > 0) {
     for (const ar of activeRuns) {
       if (!ar || !ar.dir) continue;
       const c = readOpenContract(ar.dir);
-      if (!c || c._corrupt) continue;
+      if (!c) continue;
+      const runDirReal = realpathSafe(ar.dir);
+      if (c._corrupt) {
+        for (const rootDir of roots) {
+          if (!isInsideDir(absTarget, rootDir)) continue;
+          if (isWrite) {
+            return { decision: 'deny', category: 'contract-corrupt-guard', reason: `Autoresearch outcome-contract guard: '${ar.dir}/outcome-contract.json' is corrupt — failing closed on repository writes.` };
+          }
+          if (isRead && !isInsideDir(absTarget, runDirReal) && absTarget !== runDirReal) {
+            return { decision: 'deny', category: 'contract-corrupt-guard', reason: `Autoresearch outcome-contract guard: '${ar.dir}/outcome-contract.json' is corrupt — failing closed on repository reads outside run_dir.` };
+          }
+        }
+        continue;
+      }
+      const m = readOpenManifest(ar.dir);
       for (const rootDir of roots) {
         if (!isInsideDir(absTarget, rootDir)) continue;
         const rel = toPosix(path.relative(rootDir, absTarget));
-        if (matchesHoldout(rel, c.holdout_patterns) || (c.split_mode === 'splits' && isProtectedEvalPath(rel))) {
-          return { decision: 'deny', category: 'holdout-read-guard', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+        if (isWrite) {
+          if (matchesHoldout(rel, c.holdout_patterns) || isProtectedEvalPath(rel)) {
+            return { decision: 'deny', category: 'holdout-guard', reason: `Autoresearch outcome-contract holdout-guard: modifying '${rel}' is forbidden while an outcome contract is open.` };
+          }
+        }
+        if (isRead) {
+          const isPinnedInRun = Boolean(m && m.protected_hashes && Object.prototype.hasOwnProperty.call(m.protected_hashes, rel));
+          if (matchesHoldout(rel, c.holdout_patterns) || (rel !== 'autoresearch/holdout-ledger.json' && !isPinnedInRun && isProtectedEvalPath(rel))) {
+            return { decision: 'deny', category: 'holdout-read-guard', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+          }
         }
       }
     }
@@ -585,7 +609,9 @@ const evaluateBashCommand = createBashEvaluator({
   shellSegmentsWithEnv,
   realpathSafe,
   readOpenManifest,
+  readOpenContract,
   checkRsiManifestGuard,
+  checkControlPlaneGuard,
   matchesHoldout,
   isProtectedEvalPath,
   CONTROL_PLANE_FILES,

@@ -1533,7 +1533,7 @@ check_bash_guard "deny" "python3 -c \"import os; os.popen('node scripts/rsi-gate
 
 # Sibling run directory isolation
 mkdir -p "$BASH_WS/autoresearch/discover-other" "$BASH_WS/autoresearch/rsi-other"
-for sib_ok in "autoresearch/discover-other/discovery-report.md" "autoresearch/discover-other/discovery-state.json"; do
+for sib_ok in "autoresearch/discover-other/discovery-report.md"; do
   SIB_OK_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"ok"}}))' "$BASH_WS" "$sib_ok" | node "$HOOKS_DIR/eval-guard.cjs")
   TOTAL=$((TOTAL + 1))
   if [[ -z "$SIB_OK_OUT" || "$SIB_OK_OUT" == *'"permissionDecision":"allow"'* ]]; then
@@ -1542,7 +1542,7 @@ for sib_ok in "autoresearch/discover-other/discovery-report.md" "autoresearch/di
     printf '  FAIL: %s (%s)\n' "eval-guard Write: allows sibling $sib_ok" "$SIB_OK_OUT"; FAIL=$((FAIL + 1))
   fi
 done
-for sib_cp in "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other/stage-ledger.json" "autoresearch/rsi-other/repairs/tok.json"; do
+for sib_cp in "autoresearch/discover-other/discovery-state.json" "autoresearch/discover-other/probe-ledger.tsv" "autoresearch/rsi-other/rsi-manifest.json" "autoresearch/rsi-other/stage-ledger.json" "autoresearch/rsi-other/repairs/tok.json"; do
   SIB_CP_OUT=$(node -e 'console.log(JSON.stringify({cwd:process.argv[1],tool_name:"Write",tool_input:{file_path:process.argv[1]+"/"+process.argv[2],content:"{}"}}))' "$BASH_WS" "$sib_cp" | node "$HOOKS_DIR/eval-guard.cjs")
   TOTAL=$((TOTAL + 1))
   if [[ "$SIB_CP_OUT" == *'"permissionDecision":"deny"'* ]]; then
@@ -1878,7 +1878,7 @@ for (const [name, cpFile, flagFile, flagConst] of hosts) {
   const sib = extractSet(cpFile, 'SIBLING_CLI_CONTROL_FILES');
   const flags = extractRsiBoolFlags(flagFile, flagConst);
   if (cp.length !== 27 || !cp.includes('eval-attest.jsonl')) throw new Error(`${name} CONTROL_PLANE_FILES count=${cp.length}`);
-  if (sib.length !== 23 || !sib.includes('eval-attest.jsonl')) throw new Error(`${name} SIBLING_CLI_CONTROL_FILES count=${sib.length}`);
+  if (sib.length !== 25 || !sib.includes('eval-attest.jsonl') || !sib.includes('discovery-state.json') || !sib.includes('probe-ledger.tsv')) throw new Error(`${name} SIBLING_CLI_CONTROL_FILES count=${sib.length}`);
   for (const req of ['strict', 'json', 'clean-eval', 'in-place-eval']) {
     if (!flags.includes(req)) throw new Error(`${name} missing bool flag ${req}`);
   }
@@ -1891,7 +1891,7 @@ for (const [name, cpFile, flagFile, flagConst] of hosts) {
 }
 NODE
 then
-  printf '  PASS: %s\n' "P1 parity: all 5 hosts share identical CONTROL_PLANE_FILES (27), SIBLING_CLI_CONTROL_FILES (23), and rsi-gate bool flags"
+  printf '  PASS: %s\n' "P1 parity: all 5 hosts share identical CONTROL_PLANE_FILES (27), SIBLING_CLI_CONTROL_FILES (25), and rsi-gate bool flags"
   PASS=$((PASS + 1))
 else
   printf '  FAIL: %s\n' "P1 parity: 5-host CONTROL_PLANE_FILES / bool flag parity mismatch"

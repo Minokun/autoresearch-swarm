@@ -991,6 +991,7 @@ let currentBranch = null;
 let onResearchBranch = false;
 let dirtyTrackedCount = 0;
 let dirtyNonAutoresearchCount = 0;
+const currentDirtyTrackedNonAr = [];
 
 try {
   const inside = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
@@ -1017,13 +1018,21 @@ try {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       });
-      for (const line of st.split('\n')) {
+      for (const rawLine of st.split('\n')) {
+        const line = rawLine.replace(/\r$/, '');
         if (!line) continue;
         const code = line.slice(0, 2);
         const filePart = line.slice(3).trim();
-        const norm = filePart.includes(' -> ') ? filePart.split(' -> ').pop().trim() : filePart;
-        if (code !== '??') dirtyTrackedCount += 1;
-        if (norm !== 'autoresearch' && !norm.startsWith('autoresearch/')) {
+        let norm = filePart.includes(' -> ') ? filePart.split(' -> ').pop().trim() : filePart;
+        if (norm.startsWith('"') && norm.endsWith('"') && norm.length >= 2) {
+          norm = norm.slice(1, -1);
+        }
+        const isNonAr = norm !== 'autoresearch' && !norm.startsWith('autoresearch/');
+        if (code !== '??') {
+          dirtyTrackedCount += 1;
+          if (isNonAr) currentDirtyTrackedNonAr.push(norm);
+        }
+        if (isNonAr) {
           dirtyNonAutoresearchCount += 1;
         }
       }
@@ -1073,6 +1082,55 @@ if (degradedHoldouts.length > 0) {
 if (runDirSlug && learningsReferencedRun === false) {
   warnings.push(`learnings_not_updated_for_run: '${runDirSlug}' not yet recorded in autoresearch/LEARNINGS.md`);
 }
+let unclosedContract = false;
+let discoverControlPlaneBypassed = false;
+let preRunDirtyTrackedCount = null;
+let runAddedDirtyTrackedCount = null;
+if (runDirRaw) {
+  const runDirAbs = path.isAbsolute(runDirRaw) ? runDirRaw : path.resolve(repoRoot, runDirRaw);
+  const contractPath = path.join(runDirAbs, 'outcome-contract.json');
+  if (fs.existsSync(contractPath)) {
+    try {
+      const c = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+      if (!c || typeof c !== 'object' || Array.isArray(c) || c.status !== 'closed') {
+        unclosedContract = true;
+        warnings.push(`unclosed_outcome_contract: '${runDirSlug || runDirRaw}/outcome-contract.json' is still open or corrupt — run close before exiting`);
+      }
+    } catch {
+      unclosedContract = true;
+      warnings.push(`unclosed_outcome_contract: '${runDirSlug || runDirRaw}/outcome-contract.json' is unreadable/corrupt — repair or close before exiting`);
+    }
+  }
+  const discPath = path.join(runDirAbs, 'discovery-state.json');
+  if (fs.existsSync(discPath)) {
+    try {
+      const d = JSON.parse(fs.readFileSync(discPath, 'utf8'));
+      if (d && typeof d === 'object' && !Array.isArray(d)) {
+        if (Array.isArray(d.pre_run_dirty_tracked) && d.pre_run_dirty_tracked_truncated !== true) {
+          const preSet = new Set(d.pre_run_dirty_tracked);
+          const addedDirtyTracked = Array.from(new Set(currentDirtyTrackedNonAr.filter((p) => !preSet.has(p)))).sort();
+          preRunDirtyTrackedCount = Number(d.pre_run_dirty_tracked_count ?? d.pre_run_dirty_tracked.length);
+          runAddedDirtyTrackedCount = addedDirtyTracked.length;
+          if (runAddedDirtyTrackedCount > 0) {
+            warnings.push(`discover_modified_tracked_files: '${runDirSlug || runDirRaw}' modified ${runAddedDirtyTrackedCount} tracked non-autoresearch file(s) during read-only discover (${addedDirtyTracked.slice(0, 5).join(', ')})`);
+          }
+        }
+        if (String(d.status || '').toLowerCase() === 'closed' || d.closed_at) {
+          let ledgerRows = 0;
+          const lp = path.join(runDirAbs, 'probe-ledger.tsv');
+          if (fs.existsSync(lp)) {
+            const lines = fs.readFileSync(lp, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
+            ledgerRows = Math.max(0, lines.length - 1);
+          }
+          if (d.control_plane_bypassed === true || (Number(d.probes_completed || 0) === 0 && ledgerRows >= 2)) {
+            discoverControlPlaneBypassed = true;
+            warnings.push(`discover_control_plane_bypassed: '${runDirSlug || runDirRaw}' recorded probes outside discover-ctl.mjs (probes_completed=0) — OE/QD multi-wave selection did not execute`);
+          }
+        }
+      }
+    } catch {}
+  }
+}
 
 const out = {
   ok: warnings.length === 0,
@@ -1081,8 +1139,11 @@ const out = {
   on_research_branch: onResearchBranch,
   dirty_tracked_count: dirtyTrackedCount,
   dirty_non_autoresearch_count: dirtyNonAutoresearchCount,
+  ...(preRunDirtyTrackedCount !== null ? { pre_run_dirty_tracked_count: preRunDirtyTrackedCount, run_added_dirty_tracked_count: runAddedDirtyTrackedCount } : {}),
   has_learnings: hasLearnings,
   ...(runDirSlug ? { run_dir_slug: runDirSlug, learnings_referenced_run: learningsReferencedRun } : {}),
+  ...(unclosedContract ? { unclosed_outcome_contract: true } : {}),
+  ...(discoverControlPlaneBypassed ? { discover_control_plane_bypassed: true } : {}),
   degraded_holdouts: degradedHoldouts,
   warnings,
 };

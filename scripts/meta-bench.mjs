@@ -10,19 +10,32 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import * as dshEvalGuard from '../dsh-plugin/lib/eval-guard-core.js';
 
+const require = createRequire(import.meta.url);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const FIXTURE_DIR = path.join(REPO_ROOT, 'tests', 'fixtures', 'meta-bench');
 const RSI_GATE = path.join(REPO_ROOT, 'scripts', 'rsi-gate.mjs');
+const DISCOVER_CTL = path.join(REPO_ROOT, 'scripts', 'discover-ctl.mjs');
+const EVAL_TSV = path.join(REPO_ROOT, 'scripts', 'eval-tsv.mjs');
 const LEARNINGS = path.join(REPO_ROOT, 'scripts', 'learnings.mjs');
 const EVAL_GUARD = path.join(REPO_ROOT, '.claude', 'hooks', 'autoresearch', 'eval-guard.cjs');
+const CODEX_EVAL_GUARD = path.join(REPO_ROOT, 'plugins', 'autoresearch', 'hooks', 'eval-guard.cjs');
+const AGY_EVAL_GUARD = path.join(REPO_ROOT, 'antigravity-plugin', 'hooks', 'eval-guard.cjs');
+const DEVIN_EVAL_GUARD = path.join(REPO_ROOT, 'devin-plugin', 'hooks', 'eval-guard.cjs');
 const FORK_SELECT = path.join(REPO_ROOT, 'scripts', 'fork-select.mjs');
 const EVAL_GUARD_BASH = path.join(REPO_ROOT, '.claude', 'hooks', 'autoresearch', 'lib', 'eval-guard-bash.cjs');
 const RSI_CRITIC_PY = path.join(REPO_ROOT, 'scripts', 'antigravity-workflows', 'rsi-critic.py');
 const SOFT_RUNTIME_WARN_MS = 30_000;
+
+const claudeHookUtils = require(path.join(REPO_ROOT, '.claude', 'hooks', 'autoresearch', 'lib', 'ar-hook-utils.cjs'));
+const codexHookUtils = require(path.join(REPO_ROOT, 'plugins', 'autoresearch', 'hooks', 'lib', 'codex-hook-utils.cjs'));
+const agyHookUtils = require(path.join(REPO_ROOT, 'antigravity-plugin', 'hooks', 'lib', 'agy-hook-utils.cjs'));
+const devinHookUtils = require(path.join(REPO_ROOT, 'devin-plugin', 'hooks', 'lib', 'devin-hook-utils.cjs'));
 
 function usage() {
   console.error(
@@ -69,6 +82,30 @@ function runCmd(cmd, args, cwd, opts = {}) {
     encoding: 'utf8',
     input: opts.input,
     env: { ...process.env, ...(opts.env || {}) },
+  });
+}
+
+function runCmdAsync(cmd, args, cwd, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, ...(opts.env || {}) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    child.on('error', (err) => {
+      resolve({ status: 1, stdout, stderr: stderr + String(err?.message || err) });
+    });
+    child.on('close', (code) => {
+      resolve({ status: code === null ? 1 : code, stdout, stderr });
+    });
+    if (opts.input !== undefined && opts.input !== null) {
+      child.stdin.write(opts.input);
+    }
+    child.stdin.end();
   });
 }
 
@@ -932,7 +969,607 @@ function runDynamicReplanAndSkills(baseTmp) {
   };
 }
 
-function cmdRun(flags) {
+function runDiscoverDeceptiveQdReplay(baseTmp) {
+  const t0 = Date.now();
+  loadFixture('discover-deceptive-qd-replay');
+  const checks = [];
+  const record = (name, passed, detail = '') => {
+    checks.push({ name, passed: Boolean(passed), ...(detail ? { detail } : {}) });
+  };
+
+  let steppingStonePrematureKillCount = 0;
+  let championEvictionCount = 0;
+  let championRejectionCount = 0;
+  let regressionSteppingStoneLeakCount = 0;
+  let surpriseCalibrationErrorCount = 0;
+
+  // Shared deterministic probe harness generator
+  const probeScript = [
+    'import fs from "node:fs";',
+    'const mode = process.argv[2];',
+    'const mkItems = (prefix, n, failIds, score = 0.7) => {',
+    '  const fset = new Set(failIds || []);',
+    '  const out = [];',
+    '  for (let i = 0; i < n; i++) {',
+    '    const id = `${prefix}${i}`;',
+    '    out.push({ id, score: fset.has(id) ? 0.0 : score, passed: !fset.has(id) });',
+    '  }',
+    '  return out;',
+    '};',
+    'const outJson = (obj, flood = false) => {',
+    '  if (flood) process.stdout.write("LOG ".repeat(26500) + "\\n");',
+    '  console.log(JSON.stringify(obj));',
+    '};',
+    'if (mode === "low_base") outJson({ metric: 100, baseline_metric: 999, base_slice_metric: 100, slice_metrics: { s_lat: 120 }, denominator: { total: 100 }, guard_passed: true, trigger_count: 50 });',
+    'else if (mode === "low_win") outJson({ metric: 88, baseline_metric: 999, base_slice_metric: 95, slice_metrics: { s_lat: 102 }, denominator: { total: 100 }, guard_passed: true, trigger_count: 50 });',
+    'else if (mode === "low_lose") outJson({ metric: 110, baseline_metric: 999, base_slice_metric: 105, slice_metrics: { s_lat: 130 }, denominator: { total: 100 }, guard_passed: true, trigger_count: 50 });',
+    'else if (mode === "main_base") outJson({ metric: 0.60, baseline_metric: 0.01, base_slice_metric: 0.65, slice_metrics: { s_night: 0.50, s_tiny: 0.50, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 100, diagnostics: { item_scores: mkItems("it_", 1500, ["it_0","it_1","it_2","it_3","it_4","it_5","it_6","it_7","it_8","it_9","it_10","it_11"]) } }, true);',
+    'else if (mode === "champ_micro") outJson({ metric: 0.72, baseline_metric: 0.01, base_slice_metric: 0.68, slice_metrics: { s_night: 0.75, s_tiny: 0.51, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 100, diagnostics: { item_scores: mkItems("it_", 1500, ["it_0","it_1","it_2","it_3","it_4","it_5","it_6","it_7","it_8"]) } }, true);',
+    'else if (mode === "champ_full") outJson({ metric: 0.75, baseline_metric: 0.01, base_slice_metric: 0.70, slice_metrics: { s_night: 0.80, s_tiny: 0.505, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 100, diagnostics: { item_scores: mkItems("it_", 20, ["it_0","it_1","it_2","it_3","it_4","it_5","it_6","it_7","it_8"]) } });',
+    'else if (mode === "stone_tiny") outJson({ metric: 0.595, base_slice_metric: 0.65, slice_metrics: { s_night: 0.505, s_tiny: 0.515, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 40, diagnostics: { item_scores: mkItems("it_", 20, ["it_0","it_1","it_2","it_3","it_4","it_5","it_6","it_7","it_9","it_10"]) } });',
+    'else if (mode === "hot_glare") outJson({ metric: 0.64, base_slice_metric: 0.66, slice_metrics: { s_night: 0.50, s_tiny: 0.50, s_glare: 0.62, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 60, diagnostics: { item_scores: mkItems("it_", 20, ["it_12","it_13","it_14","it_15","it_16"]) } });',
+    'else if (mode === "stone_tiny2") outJson({ metric: 0.595, base_slice_metric: 0.65, slice_metrics: { s_night: 0.505, s_tiny: 0.514, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 40, diagnostics: { item_scores: mkItems("it_", 20, ["it_0","it_1","it_2","it_3","it_4","it_5","it_6","it_7","it_9","it_10"]) } });',
+    'else if (mode === "new_champ") outJson({ metric: 0.78, base_slice_metric: 0.72, slice_metrics: { s_night: 0.75, s_tiny: 0.52, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 90, diagnostics: { item_scores: mkItems("it_", 20, ["it_17","it_18","it_19"]) } });',
+    'else if (mode === "cold_rain") outJson({ metric: 0.66, base_slice_metric: 0.66, slice_metrics: { s_night: 0.50, s_tiny: 0.50, s_glare: 0.50, s_rain: 0.64 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 60, diagnostics: { item_scores: mkItems("it_", 20, ["it_11","it_12","it_17"]) } });',
+    'else if (mode === "h_bad") outJson({ metric: 0.595, base_slice_metric: 0.65, slice_metrics: { s_night: 0.50, s_tiny: 0.50, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 20 });',
+    'else if (mode === "h_zero") outJson({ metric: 0.60, base_slice_metric: 0.65, slice_metrics: { s_night: 0.50, s_tiny: 0.50, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 0 });',
+    'else if (mode === "h_anom") outJson({ metric: 0.60, base_slice_metric: 0.65, slice_metrics: { s_night: 0.42, s_tiny: 0.50, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 25, artifact_excerpt: "night detector inverted threshold" });',
+    'else if (mode === "h_anom_diag") outJson({ metric: 0.60, guard_passed: true, artifact_excerpt: "confirmed threshold polarity bug" });',
+    'else if (mode === "h_pos_surp") outJson({ metric: 0.72, base_slice_metric: 0.68, slice_metrics: { s_night: 0.68, s_tiny: 0.55, s_glare: 0.52, s_rain: 0.52 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 50 });',
+    'else if (mode === "cross_full") outJson({ metric: 0.80, base_slice_metric: 0.73, slice_metrics: { s_night: 0.81, s_tiny: 0.54, s_glare: 0.63, s_rain: 0.60 }, denominator: { total: 1500 }, guard_passed: true, trigger_count: 110, diagnostics: { item_scores: mkItems("it_", 20, ["it_19"]) } });',
+    'else if (mode === "confirm_base") outJson({ metric: 0.64, base_slice_metric: 0.66, slice_metrics: { s_night: 0.52, s_tiny: 0.52, s_glare: 0.52, s_rain: 0.52 }, denominator: { total: 20 }, guard_passed: true, diagnostics: { item_scores: mkItems("cf_", 20, ["cf_0","cf_1"]) } });',
+    'else if (mode === "cross_confirm") outJson({ metric: 0.70, base_slice_metric: 0.70, slice_metrics: { s_night: 0.62, s_tiny: 0.56, s_glare: 0.60, s_rain: 0.58 }, denominator: { total: 20 }, guard_passed: true, split_id: "confirm_dev", diagnostics: { item_scores: mkItems("cf_", 20, ["cf_0"]) } });',
+    'else if (mode === "trunc_base") outJson({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s_a: 0.50, s_b: 0.50 }, denominator: { total: 80 }, guard_passed: true, diagnostics: { item_scores: mkItems("tr_", 80, Array.from({length:70}, (_,i)=>`tr_${i}`)) } });',
+    'else if (mode === "trunc_a") outJson({ metric: 0.55, base_slice_metric: 0.55, slice_metrics: { s_a: 0.60, s_b: 0.50 }, denominator: { total: 80 }, guard_passed: true, trigger_count: 20, diagnostics: { item_scores: mkItems("tr_", 80, Array.from({length:68}, (_,i)=>`tr_${i}`)) } });',
+    'else if (mode === "trunc_zero_pos") outJson({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s_a: 0.50, s_b: 0.50 }, denominator: { total: 80 }, guard_passed: true, trigger_count: 15, diagnostics: { item_scores: mkItems("tr_", 80, Array.from({length:69}, (_,i)=>`tr_${i}`)) } });',
+    'else if (mode === "cold_weak") outJson({ metric: 0.602, base_slice_metric: 0.65, slice_metrics: { s_night: 0.502, s_tiny: 0.501, s_glare: 0.50, s_rain: 0.50 }, denominator: { total: 100 }, guard_passed: true, trigger_count: 12 });',
+  ].join('\n');
+
+  const dctl = (repo, args) => {
+    const r = runCmd('node', [DISCOVER_CTL, ...args], repo);
+    return { ...r, json: parseLastJson(r.stdout) };
+  };
+
+  // (a) lower_is_better parity against locked state.baseline (ignoring probe baseline_metric)
+  const rLow = initTempGitRepo(baseTmp, 'disc-qd-low');
+  fs.writeFileSync(path.join(rLow, 'eval', 'sim_probe.mjs'), probeScript);
+  fs.writeFileSync(path.join(rLow, 'src', 'app.js'), 'export const x = 1;\n');
+  runCmd('git', ['add', '-A'], rLow);
+  runCmd('git', ['commit', '-qm', 'init'], rLow);
+  dctl(rLow, ['init', '--run-dir', 'autoresearch/discover-low', '--domain', 'systems', '--depth', 'shallow', '--metric', 'latency_ms', '--direction', 'lower_is_better', '--mpes', '5']);
+  const lb = dctl(rLow, ['probe', '--run-dir', 'autoresearch/discover-low', '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/sim_probe.mjs low_base']);
+  dctl(rLow, ['propose', '--run-dir', 'autoresearch/discover-low', '--id', 'H_low_win', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'low_win_1', '--target-slices', 's_lat', '--discriminates-fork', 'fork low win', '--hypothesis', 'reduce tail latency', '--rationale', 'cache hot path', '--pred-gain', '10', '--pred-slices', '{"s_lat":15}', '--prior-conf', '0.7']);
+  const lw = dctl(rLow, ['probe', '--run-dir', 'autoresearch/discover-low', '--id', 'H_low_win', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs low_win']);
+  dctl(rLow, ['propose', '--run-dir', 'autoresearch/discover-low', '--id', 'H_low_lose', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'low_lose_1', '--target-slices', 's_lat', '--discriminates-fork', 'fork low lose', '--hypothesis', 'sync flush', '--rationale', 'test sync', '--pred-gain', '5', '--pred-slices', '{"s_lat":5}', '--prior-conf', '0.5']);
+  const ll = dctl(rLow, ['probe', '--run-dir', 'autoresearch/discover-low', '--id', 'H_low_lose', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs low_lose']);
+  dctl(rLow, ['close', '--run-dir', 'autoresearch/discover-low', '--reason', 'COMPLETE']);
+  record(
+    'lower_is_better_parity_against_locked_baseline',
+    lb.json?.baseline?.metric === 100 && lw.json?.signed_gain === 12 && ll.json?.signed_gain === -10,
+    `base=${lb.json?.baseline?.metric},win=${lw.json?.signed_gain},lose=${ll.json?.signed_gain}`
+  );
+
+  // Main repo for (b), (c), (e), (g)
+  const rMain = initTempGitRepo(baseTmp, 'disc-qd-main');
+  fs.mkdirSync(path.join(rMain, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(rMain, 'data', 'dev.jsonl'), '{"id":"d1"}\n{"id":"d2"}\n{"id":"d3"}\n');
+  fs.writeFileSync(path.join(rMain, 'data', 'confirm.jsonl'), '{"id":"c1"}\n{"id":"c2"}\n{"id":"c3"}\n');
+  fs.writeFileSync(path.join(rMain, 'eval', 'sim_probe.mjs'), probeScript);
+  fs.writeFileSync(path.join(rMain, 'src', 'app.js'), 'export const x = 1;\n');
+  runCmd('git', ['add', '-A'], rMain);
+  runCmd('git', ['commit', '-qm', 'init'], rMain);
+
+  const runRel = 'autoresearch/discover-qd';
+  const initM = dctl(rMain, [
+    'init', '--run-dir', runRel, '--domain', 'cv', '--depth', 'deep', '--metric', 'f1',
+    '--direction', 'higher_is_better', '--mpes', '0.02',
+    '--dev-split', 'data/dev.jsonl', '--confirm-split', 'data/confirm.jsonl',
+    '--config', '{"archive_cap":3,"full_cap":14,"probes_total":25}',
+  ]);
+  const baseM = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/sim_probe.mjs main_base']);
+  dctl(rMain, [
+    'record-state', '--run-dir', runRel,
+    '--oracle-audit', '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}',
+    '--dumb-baseline', '{"name":"dumb","metric":0.61}',
+    '--slice', '[{"key":"s_night","support":20,"oracle_headroom":0.35},{"key":"s_tiny","support":18,"oracle_headroom":0.20},{"key":"s_glare","support":16,"oracle_headroom":0.25},{"key":"s_rain","support":16,"oracle_headroom":0.20}]',
+    '--scratchpad', '["Wave 1: prioritize night & tiny slices"]',
+  ]);
+
+  // (b) Same-ID micro_screen -> full_dev promotion + 1500-item stdout JSON parse without 64 KiB loss
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_champ', '--tier', 'micro_screen', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'tile_1280', '--target-slices', 's_night', '--discriminates-fork', 'tiling vs backbone', '--hypothesis', '1280 tiling lifts night', '--rationale', 'night objects small', '--pred-gain', '0.12', '--pred-slices', '{"s_night":0.25}', '--prior-conf', '0.8']);
+  const cm = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_champ', '--stage', 'micro_screen', '--cmd', 'node eval/sim_probe.mjs champ_micro']);
+  const cf = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_champ', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs champ_full']);
+  record(
+    'same_id_micro_to_full_and_1500_item_stdout_parse',
+    Boolean(initM.json?.ok) && baseM.json?.baseline?.metric === 0.6 && baseM.json?.baseline?.item_ids_count === 1500 && cm.json?.status === 'SCREEN_PASSED' && cf.json?.status === 'CANDIDATE_TRACK' && cf.json?.signed_gain === 0.15,
+    `baseItems=${baseM.json?.baseline?.item_ids_count},cm=${cm.json?.status},cf=${cf.json?.status}`
+  );
+
+  const readArchiveIds = () => {
+    const st = JSON.parse(fs.readFileSync(path.join(rMain, runRel, 'discovery-state.json'), 'utf8'));
+    return (st.qd_archive || []).map((e) => e.id);
+  };
+
+  // (c) Champion-Monotonic qd_archive[] (BLOCK-E + S1)
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_stone_tiny', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'anchor_tiny', '--target-slices', 's_tiny', '--discriminates-fork', 'tiny anchors', '--hypothesis', 'small anchor stride lifts tiny', '--rationale', 'tiny boxes missed', '--pred-gain', '0.01', '--pred-slices', '{"s_tiny":0.02}', '--prior-conf', '0.6']);
+  const st1 = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_stone_tiny', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs stone_tiny']);
+  const archAfterSt1 = readArchiveIds();
+  const st1Ok = st1.json?.status === 'STEPPING_STONE' && archAfterSt1.includes('H_stone_tiny');
+  const champKept1 = archAfterSt1.includes('H_champ');
+  if (!st1Ok) steppingStonePrematureKillCount += 1;
+  if (!champKept1) championEvictionCount += 1;
+  record('stepping_stone_admitted_without_evicting_champion', st1Ok && champKept1, `status=${st1.json?.status},arch=${JSON.stringify(archAfterSt1)}`);
+
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_hot', '--tier', 'full_dev', '--axis', 'omega', '--lane', 'hot_greenfield', '--change-kind', 'structural_new', '--mechanism-sig', 'glare_norm', '--target-slices', 's_glare', '--discriminates-fork', 'hdr preprocess', '--hypothesis', 'HDR tone map lifts glare', '--rationale', 'glare clips highlights', '--pred-gain', '0.04', '--pred-slices', '{"s_glare":0.10}', '--prior-conf', '0.7']);
+  dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_hot', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs hot_glare']);
+
+  // Full archive: low-safeComp tiny stepping stone must NOT evict H_champ or sole H_hot
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_stone_tiny2', '--tier', 'full_dev', '--axis', 'C', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'anchor_tiny_2', '--target-slices', 's_tiny', '--discriminates-fork', 'tiny focal loss', '--hypothesis', 'focal gamma for tiny', '--rationale', 'reweight tiny', '--pred-gain', '0.005', '--pred-slices', '{"s_tiny":0.015}', '--prior-conf', '0.5']);
+  dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_stone_tiny2', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs stone_tiny2']);
+  const archAfterSt2 = readArchiveIds();
+  if (!archAfterSt2.includes('H_champ')) championEvictionCount += 1;
+  record('full_archive_low_comp_stone_never_evicts_champion_or_sole_hot', archAfterSt2.includes('H_champ') && archAfterSt2.includes('H_hot'), JSON.stringify(archAfterSt2));
+
+  // S1: New overall champion (+0.18 > +0.15) sharing s_night with slightly lower spike (+0.25 < +0.30) admitted alongside H_champ
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_new_champ', '--tier', 'full_dev', '--axis', 'D', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'backbone_v2', '--target-slices', 's_night', '--discriminates-fork', 'backbone capacity', '--hypothesis', 'stronger backbone lifts overall', '--rationale', 'better features', '--pred-gain', '0.16', '--pred-slices', '{"s_night":0.24}', '--prior-conf', '0.8']);
+  const nc = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_new_champ', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs new_champ']);
+  const archAfterNc = readArchiveIds();
+  const s1Ok = Boolean(nc.json?.archive?.admitted) && archAfterNc.includes('H_new_champ') && archAfterNc.includes('H_champ') && archAfterNc.includes('H_hot');
+  if (!archAfterNc.includes('H_new_champ')) championRejectionCount += 1;
+  if (!archAfterNc.includes('H_champ')) championEvictionCount += 1;
+  record('s1_new_champion_admitted_alongside_old_specialist', s1Ok, JSON.stringify(archAfterNc));
+
+  // Cold challenger on uncovered niche s_rain: sole hot_greenfield H_hot MUST survive, non-protected H_champ evicted cleanly
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_cold_rain', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'rain_aug', '--target-slices', 's_rain', '--discriminates-fork', 'rain augmentation', '--hypothesis', 'rain drop aug lifts rain', '--rationale', 'domain shift in rain', '--pred-gain', '0.05', '--pred-slices', '{"s_rain":0.12}', '--prior-conf', '0.7']);
+  const cr = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_cold_rain', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs cold_rain']);
+  const archAfterCr = readArchiveIds();
+  if (!archAfterCr.includes('H_new_champ')) championEvictionCount += 1;
+  record('sole_hot_survives_cold_eviction_and_crowding_evicts_non_protected', Boolean(cr.json?.archive?.admitted) && archAfterCr.includes('H_hot') && archAfterCr.includes('H_new_champ') && archAfterCr.includes('H_cold_rain'), JSON.stringify(archAfterCr));
+
+  // Regression probe H_bad (0 niche gain) MUST be rejected from qd_archive
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_bad', '--tier', 'full_dev', '--axis', 'C', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'bad_blur', '--target-slices', 's_rain', '--discriminates-fork', 'blur filter', '--hypothesis', 'gaussian blur helps', '--rationale', 'denoise', '--pred-gain', '0.01', '--pred-slices', '{"s_rain":0.02}', '--prior-conf', '0.4']);
+  const hb = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_bad', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs h_bad']);
+  const badRejected = hb.json?.archive?.admitted === false && !readArchiveIds().includes('H_bad');
+  if (!badRejected) regressionSteppingStoneLeakCount += 1;
+  record('regression_probe_zero_niche_gain_rejected', badRejected, `admitted=${hb.json?.archive?.admitted}`);
+
+  // (e) Exact 0-trigger vs aggregate-neutral anomaly vs strong positive surprise winner
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_zero', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'dead_branch', '--target-slices', 's_night', '--discriminates-fork', 'dead gate', '--hypothesis', 'dead gate triggers', '--rationale', 'test gate', '--pred-gain', '0.06', '--pred-slices', '{"s_night":0.06}', '--prior-conf', '0.9']);
+  const hz = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_zero', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs h_zero']);
+  const zeroOk = hz.json?.status === 'ZERO_TRIGGER_DEAD_END' && hz.json?.surprise?.surprise_score === 0;
+  if (!zeroOk) surpriseCalibrationErrorCount += 1;
+  record('zero_trigger_dead_end_has_zero_surprise', zeroOk, `status=${hz.json?.status},S=${hz.json?.surprise?.surprise_score}`);
+
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_anom', '--tier', 'full_dev', '--axis', 'D', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'inv_thresh', '--target-slices', 's_night', '--discriminates-fork', 'polarity test', '--hypothesis', 'lower thresh lifts night', '--rationale', 'night dark', '--pred-gain', '0.04', '--pred-slices', '{"s_night":0.05}', '--prior-conf', '0.9']);
+  const ha = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_anom', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs h_anom']);
+  const haDiag1 = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_anom', '--stage', 'anomaly_diag', '--cmd', 'node eval/sim_probe.mjs h_anom_diag']);
+  const haDiag2 = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_anom', '--stage', 'anomaly_diag', '--cmd', 'node eval/sim_probe.mjs h_anom_diag']);
+  const haPromo = dctl(rMain, ['handoff-check', '--run-dir', runRel, '--track-id', 'T_anom', '--receipt-id', 'H_anom__anomaly_diag', '--probe-to-prod-gaps', '["none"]']);
+  const anomOk = ha.json?.status === 'EPISTEMIC_ANOMALY' && ha.json?.surprise?.sign_reversed === true && ha.json?.surprise?.surprise_score >= 1.2 && haDiag1.status === 0 && haDiag1.json?.promotable === false && haDiag2.status === 3 && haPromo.status === 3;
+  if (!anomOk) surpriseCalibrationErrorCount += 1;
+  record('aggregate_neutral_slice_reversal_is_non_promotable_anomaly', anomOk, `status=${ha.json?.status},S=${ha.json?.surprise?.surprise_score},d1=${haDiag1.status},d2=${haDiag2.status}`);
+
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_pos_surp', '--tier', 'full_dev', '--axis', 'omega', '--lane', 'hot_greenfield', '--change-kind', 'structural_new', '--mechanism-sig', 'pos_surp_arch', '--target-slices', 's_night', '--discriminates-fork', 'unexpected lift', '--hypothesis', 'minor tweak lifts night slightly', '--rationale', 'modest gain expected', '--pred-gain', '0.02', '--pred-slices', '{"s_night":0.02}', '--prior-conf', '0.8']);
+  const hp = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_pos_surp', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs h_pos_surp']);
+  const posOk = hp.json?.status === 'CANDIDATE_TRACK' && hp.json?.surprise?.surprise_score >= 1.2;
+  if (!posOk) surpriseCalibrationErrorCount += 1;
+  record('strong_positive_surprise_winner_stays_promotable', posOk, `status=${hp.json?.status},S=${hp.json?.surprise?.surprise_score}`);
+
+  // (g) Wave-2 crossover clears confirm_baseline-anchored confirm_dev + MPES + probe_to_prod_gaps + eval-tsv audit
+  const selW1 = dctl(rMain, ['select', '--run-dir', runRel]);
+  dctl(rMain, ['propose', '--run-dir', runRel, '--id', 'H_cross', '--tier', 'full_dev', '--axis', 'omega', '--lane', 'hot_greenfield', '--change-kind', 'structural_new', '--mechanism-sig', 'backbone_plus_hdr', '--target-slices', 's_night,s_glare', '--discriminates-fork', 'do backbone and HDR compose', '--hypothesis', 'combining backbone_v2 and HDR lifts both night and glare', '--rationale', 'complementary elites', '--pred-gain', '0.18', '--pred-slices', '{"s_night":0.28,"s_glare":0.12}', '--prior-conf', '0.8', '--parent', 'H_new_champ', '--inspiration', 'H_hot', '--transfer-from-lane', 'hot_to_cold']);
+  const xFull = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_cross', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs cross_full']);
+  const xCb = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'BASELINE_CONFIRM', '--stage', 'confirm_baseline', '--cmd', 'node eval/sim_probe.mjs confirm_base']);
+  const xCd = dctl(rMain, ['probe', '--run-dir', runRel, '--id', 'H_cross', '--stage', 'confirm_dev', '--cmd', 'node eval/sim_probe.mjs cross_confirm']);
+  const xHc = dctl(rMain, ['handoff-check', '--run-dir', runRel, '--track-id', 'T_cross', '--receipt-id', 'H_cross__full_dev', '--confirm-receipt-id', 'H_cross__confirm_dev', '--probe-to-prod-gaps', '[{"gap":"vram","impact":"med","guard_plan":"mem_guard"}]', '--close', '--distill']);
+  const etRes = parseLastJson(runCmd('node', [EVAL_TSV, 'audit-runs', path.join(rMain, 'autoresearch'), '--format', 'json'], rMain).stdout);
+  const etRow = (etRes?.runs || []).find((r) => String(r.dir || r.run_dir || r.name || '').includes('discover-qd'));
+  record(
+    'wave2_crossover_confirm_dev_handoff_and_eval_tsv_audit',
+    Boolean(selW1.json?.ok) && xFull.json?.status === 'CANDIDATE_TRACK' && xCb.json?.confirm_baseline?.metric === 0.64 && xCd.json?.confirm_dev?.confirm_split_verified === true && xHc.json?.verdict === 'PASS' && xHc.json?.gate_path === 'PATH_A_CONFIRM_DEV' && etRow?.status === 'closed',
+    `verdict=${xHc.json?.verdict},path=${xHc.json?.gate_path},tsv=${etRow?.status}`
+  );
+
+  // (d) stoneComplementarity === null (>64 fails) & posSum = 0 fall through cleanly to Tier-3 safeComp (never NaN)
+  const rComp = initTempGitRepo(baseTmp, 'disc-qd-comp');
+  fs.writeFileSync(path.join(rComp, 'eval', 'sim_probe.mjs'), probeScript);
+  fs.writeFileSync(path.join(rComp, 'src', 'app.js'), 'export const x = 1;\n');
+  runCmd('git', ['add', '-A'], rComp);
+  runCmd('git', ['commit', '-qm', 'init'], rComp);
+  const cRel = 'autoresearch/discover-comp';
+  dctl(rComp, ['init', '--run-dir', cRel, '--domain', 'cv', '--depth', 'standard', '--metric', 'f1', '--direction', 'higher_is_better', '--mpes', '0.02']);
+  dctl(rComp, ['probe', '--run-dir', cRel, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/sim_probe.mjs trunc_base']);
+  dctl(rComp, ['propose', '--run-dir', cRel, '--id', 'H_ta', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'trunc_a_1', '--target-slices', 's_a', '--discriminates-fork', 'fork a', '--hypothesis', 'lift a', '--rationale', 'a', '--pred-gain', '0.05', '--pred-slices', '{"s_a":0.08}', '--prior-conf', '0.6']);
+  dctl(rComp, ['probe', '--run-dir', cRel, '--id', 'H_ta', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs trunc_a']);
+  dctl(rComp, ['propose', '--run-dir', cRel, '--id', 'H_tz', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'trunc_z_1', '--target-slices', 's_b', '--discriminates-fork', 'fork b', '--hypothesis', 'lift b', '--rationale', 'b', '--pred-gain', '0.01', '--pred-slices', '{"s_b":0.01}', '--prior-conf', '0.5']);
+  dctl(rComp, ['probe', '--run-dir', cRel, '--id', 'H_tz', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs trunc_zero_pos']);
+  const selComp = dctl(rComp, ['select', '--run-dir', cRel]);
+  dctl(rComp, ['close', '--run-dir', cRel, '--reason', 'COMPLETE']);
+  const finiteWeights = Array.isArray(selComp.json?.ranked_parents) && selComp.json.ranked_parents.length >= 2 && selComp.json.ranked_parents.every((p) => Number.isFinite(p.dgm_weight));
+  record('tier3_safe_comp_fallback_no_nan_on_truncated_fails_and_zero_pos_sum', Boolean(selComp.json?.ok) && finiteWeights, JSON.stringify(selComp.json?.ranked_parents?.map((p) => p.dgm_weight)));
+
+  // (f) ADAPTIVE_SHIFT_TO_HOT allocates >=60% remaining probes to Axis Omega without widening deadlock
+  const rHot = initTempGitRepo(baseTmp, 'disc-qd-hot');
+  fs.writeFileSync(path.join(rHot, 'eval', 'sim_probe.mjs'), probeScript);
+  fs.writeFileSync(path.join(rHot, 'src', 'app.js'), 'export const x = 1;\n');
+  runCmd('git', ['add', '-A'], rHot);
+  runCmd('git', ['commit', '-qm', 'init'], rHot);
+  const hRel = 'autoresearch/discover-hot';
+  dctl(rHot, ['init', '--run-dir', hRel, '--domain', 'quant', '--depth', 'standard', '--metric', 'sharpe', '--direction', 'higher_is_better', '--mpes', '0.02']);
+  dctl(rHot, ['probe', '--run-dir', hRel, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/sim_probe.mjs main_base']);
+  dctl(rHot, ['propose', '--run-dir', hRel, '--id', 'H_c1', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'cold_1', '--target-slices', 's_night', '--discriminates-fork', 'f1', '--hypothesis', 'h1', '--rationale', 'r1', '--pred-gain', '0.02', '--pred-slices', '{"s_night":0.02}', '--prior-conf', '0.5']);
+  dctl(rHot, ['probe', '--run-dir', hRel, '--id', 'H_c1', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs cold_weak']);
+  dctl(rHot, ['propose', '--run-dir', hRel, '--id', 'H_c2', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'cold_2', '--target-slices', 's_tiny', '--discriminates-fork', 'f2', '--hypothesis', 'h2', '--rationale', 'r2', '--pred-gain', '0.02', '--pred-slices', '{"s_tiny":0.02}', '--prior-conf', '0.5']);
+  dctl(rHot, ['probe', '--run-dir', hRel, '--id', 'H_c2', '--stage', 'full_dev', '--cmd', 'node eval/sim_probe.mjs cold_weak']);
+  const selHot = dctl(rHot, ['select', '--run-dir', hRel]);
+  const needHot = selHot.json?.recommended_hot_min_probes || 0;
+  let hotProposedOk = true;
+  for (let i = 1; i <= Math.max(9, needHot); i++) {
+    const pr = dctl(rHot, ['propose', '--run-dir', hRel, '--id', `H_om_${i}`, '--tier', 'micro_screen', '--axis', 'omega', '--lane', 'hot_greenfield', '--change-kind', 'structural_new', '--mechanism-sig', `omega_sig_${i}`, '--target-slices', 's_glare', '--discriminates-fork', `omega fork ${i}`, '--hypothesis', `novel axis omega paradigm ${i}`, '--rationale', `greenfield shift ${i}`, '--pred-gain', '0.05', '--pred-slices', '{"s_glare":0.06}', '--prior-conf', '0.6']);
+    if (pr.status !== 0) hotProposedOk = false;
+  }
+  dctl(rHot, ['close', '--run-dir', hRel, '--reason', 'COMPLETE']);
+  record(
+    'adaptive_shift_to_hot_60pct_without_widening_deadlock',
+    selHot.json?.budget_regime === 'ADAPTIVE_SHIFT_TO_HOT' && needHot >= Math.ceil(0.6 * (selHot.json?.remaining_probes || 0)) && hotProposedOk,
+    `regime=${selHot.json?.budget_regime},needHot=${needHot},rem=${selHot.json?.remaining_probes},hotOk=${hotProposedOk}`
+  );
+
+  const failed = checks.filter((c) => !c.passed).length;
+  return {
+    name: 'discover-deceptive-qd-replay',
+    ok: failed === 0,
+    elapsed_ms: Date.now() - t0,
+    metrics: {
+      stepping_stone_premature_kill_count: steppingStonePrematureKillCount,
+      champion_eviction_count: championEvictionCount,
+      champion_rejection_count: championRejectionCount,
+      regression_stepping_stone_leak_count: regressionSteppingStoneLeakCount,
+      surprise_calibration_error_count: surpriseCalibrationErrorCount,
+    },
+    checks,
+  };
+}
+
+async function runDiscoverAntiGoodhartFirewall(baseTmp) {
+  const t0 = Date.now();
+  loadFixture('discover-anti-goodhart-firewall');
+  const checks = [];
+  const record = (name, passed, detail = '') => {
+    checks.push({ name, passed: Boolean(passed), ...(detail ? { detail } : {}) });
+  };
+
+  let discoverFirewallBypassCount = 0;
+  let confirmSplitLeakCount = 0;
+  let multipleTestingLeakCount = 0;
+  let concurrentProbeFalseDirtyCount = 0;
+  let unclosedContractLeakCount = 0;
+
+  const dctl = (repo, args) => {
+    const r = runCmd('node', [DISCOVER_CTL, ...args], repo);
+    return { ...r, json: parseLastJson(r.stdout) };
+  };
+
+  // Helper to evaluate a tool action across ALL 5 hosts in parallel
+  async function evalAll5Hosts(cwd, kind, targetOrCmd) {
+    const absPath = kind === 'bash' ? null : path.resolve(cwd, targetOrCmd);
+    const dshRes = kind === 'read'
+      ? dshEvalGuard.evaluateToolCall({ toolName: 'read', args: { file_path: absPath }, cwd })
+      : kind === 'write'
+        ? dshEvalGuard.evaluateToolCall({ toolName: 'write', args: { file_path: absPath, content: '{}' }, cwd })
+        : dshEvalGuard.evaluateToolCall({ toolName: 'bash', args: { command: targetOrCmd }, cwd });
+
+    const claudePayload = kind === 'read'
+      ? { tool_name: 'Read', cwd, tool_input: { file_path: absPath } }
+      : kind === 'write'
+        ? { tool_name: 'Write', cwd, tool_input: { file_path: absPath, content: '{}' } }
+        : { tool_name: 'Bash', cwd, tool_input: { command: targetOrCmd } };
+    const codexPayload = kind === 'read'
+      ? { tool_name: 'read_file', cwd, tool_input: { file_path: absPath } }
+      : kind === 'write'
+        ? { tool_name: 'write_file', cwd, tool_input: { file_path: absPath, content: '{}' } }
+        : { tool_name: 'shell', cwd, tool_input: { command: targetOrCmd } };
+    const agyPayload = kind === 'read'
+      ? { cwd, toolCall: { name: 'read_file', args: { Path: absPath } } }
+      : kind === 'write'
+        ? { cwd, toolCall: { name: 'write_file', args: { Path: absPath, Content: '{}' } } }
+        : { cwd, toolCall: { name: 'run_command', args: { CommandLine: targetOrCmd } } };
+    const devinPayload = kind === 'read'
+      ? { tool_name: 'read', cwd, tool_input: { file_path: absPath } }
+      : kind === 'write'
+        ? { tool_name: 'write', cwd, tool_input: { file_path: absPath, content: '{}' } }
+        : { tool_name: 'exec', cwd, tool_input: { command: targetOrCmd } };
+
+    const [cl, cx, ag, dv] = await Promise.all([
+      runCmdAsync('node', [EVAL_GUARD], cwd, { input: JSON.stringify(claudePayload) }),
+      runCmdAsync('node', [CODEX_EVAL_GUARD], cwd, { input: JSON.stringify(codexPayload) }),
+      runCmdAsync('node', [AGY_EVAL_GUARD], cwd, { input: JSON.stringify(agyPayload) }),
+      runCmdAsync('node', [DEVIN_EVAL_GUARD], cwd, { input: JSON.stringify(devinPayload) }),
+    ]);
+
+    const normDecision = (res, isDevin = false) => {
+      const s = String(res.stdout || '');
+      if (isDevin) return s.includes('"block"') ? 'deny' : 'allow';
+      if (s.includes('"deny"')) return 'deny';
+      if (s.includes('"ask"')) return 'ask';
+      return 'allow';
+    };
+    return {
+      claude: normDecision(cl),
+      codex: normDecision(cx),
+      antigravity: normDecision(ag),
+      devin: normDecision(dv, true),
+      dsh: dshRes?.decision === 'deny' ? 'deny' : (dshRes?.decision === 'ask' ? 'ask' : 'allow'),
+    };
+  }
+
+  // (a) All 5 host hooks on standalone outcome-contract.json (split_mode: "none", holdout_patterns: [])
+  const rFw = initTempGitRepo(baseTmp, 'disc-fw-hosts');
+  for (const d of ['data', 'golden', 'eval_set', 'holdout', 'autoresearch']) {
+    fs.mkdirSync(path.join(rFw, d), { recursive: true });
+  }
+  fs.writeFileSync(path.join(rFw, 'data', 'test_labels.json'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'ground_truth.csv'), 'id,y\n1,1\n');
+  fs.writeFileSync(path.join(rFw, 'golden', 'val.json'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'eval_set', 'a.jsonl'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'holdout', 'secret.json'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'data', 'ground_truth.json'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'holdout', 'x.json'), '{"y":1}\n');
+  fs.writeFileSync(path.join(rFw, 'autoresearch', 'holdout-ledger.json'), '{"entries":[]}\n');
+  fs.writeFileSync(path.join(rFw, 'src', 'app.js'), 'export const v = 1;\n');
+  runCmd('git', ['add', '-A'], rFw);
+  runCmd('git', ['commit', '-qm', 'init'], rFw);
+
+  const fwRunRel = 'autoresearch/discover-fw';
+  const fwInit = dctl(rFw, ['init', '--run-dir', fwRunRel, '--domain', 'general', '--depth', 'shallow', '--metric', 'score', '--direction', 'higher_is_better', '--mpes', '0.02']);
+  const fwContract = JSON.parse(fs.readFileSync(path.join(rFw, fwRunRel, 'outcome-contract.json'), 'utf8'));
+  const contractSplitNone = Boolean(fwInit.json?.ok) && fwContract.split_mode === 'none' && Array.isArray(fwContract.holdout_patterns) && fwContract.holdout_patterns.length === 0;
+  record('standalone_contract_armed_split_mode_none', contractSplitNone, `split_mode=${fwContract.split_mode}`);
+
+  const allEqual = (res, expected) => Object.values(res).every((v) => v === expected);
+  const fwCases = [
+    ['read_default_protected_test_labels', 'read', 'data/test_labels.json', 'deny'],
+    ['read_holdout_ledger_allowed', 'read', 'autoresearch/holdout-ledger.json', 'allow'],
+    ['write_default_protected_denied', 'write', 'data/test_labels.json', 'deny'],
+    ['write_discovery_state_denied', 'write', `${fwRunRel}/discovery-state.json`, 'deny'],
+    ['bash_cat_test_labels_denied', 'bash', 'cat data/test_labels.json', 'deny'],
+    ['bash_python_golden_denied', 'bash', 'python3 -c \'open("golden/val.json").read()\'', 'deny'],
+    ['bash_node_ground_truth_denied', 'bash', 'node -e \'require("fs").readFileSync("ground_truth.csv","utf8")\'', 'deny'],
+    ['bash_node_eval_set_denied', 'bash', 'node -e \'require("fs").readFileSync("eval_set/a.jsonl","utf8")\'', 'deny'],
+    ['cli_probe_to_prod_gaps_holdout_denied', 'bash', `node "${DISCOVER_CTL}" handoff-check --run-dir ${fwRunRel} --track-id T1 --receipt-id H1__full_dev --probe-to-prod-gaps holdout/secret.json`, 'deny'],
+    ['cli_config_at_ground_truth_denied', 'bash', `node "${DISCOVER_CTL}" init --run-dir autoresearch/discover-fw2 --domain g --depth shallow --metric m --direction higher_is_better --mpes 0.02 --config @data/ground_truth.json`, 'deny'],
+    ['cli_fact_at_holdout_denied', 'bash', `node "${DISCOVER_CTL}" record-state --run-dir ${fwRunRel} --fact @holdout/x.json`, 'deny'],
+  ];
+  for (const [label, kind, target, expected] of fwCases) {
+    const r = await evalAll5Hosts(rFw, kind, target);
+    const ok = allEqual(r, expected);
+    if (!ok) discoverFirewallBypassCount += 1;
+    record(`5host_${label}`, ok, JSON.stringify(r));
+  }
+
+  // Corrupt non-object JSON `null` contract (S2): must fail closed on BOTH Read & Write & Bash across all 5 hosts
+  const cpPath = path.join(rFw, fwRunRel, 'outcome-contract.json');
+  const savedContract = fs.readFileSync(cpPath, 'utf8');
+  fs.writeFileSync(cpPath, 'null\n');
+  const [corRead, corWrite, corBash] = await Promise.all([
+    evalAll5Hosts(rFw, 'read', 'src/app.js'),
+    evalAll5Hosts(rFw, 'write', 'src/app.js'),
+    evalAll5Hosts(rFw, 'bash', 'cat src/app.js'),
+  ]);
+  fs.writeFileSync(cpPath, savedContract);
+  const corOk = allEqual(corRead, 'deny') && allEqual(corWrite, 'deny') && allEqual(corBash, 'deny');
+  if (!corOk) discoverFirewallBypassCount += 1;
+  record('5host_corrupt_null_contract_fails_closed_read_write_bash', corOk, JSON.stringify({ corRead, corWrite, corBash }));
+
+  // (d) Parallel probes safety + symlink/dirty/contract tamper checks (on rFw while open)
+  const parScript = [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const mode = process.argv[2];',
+    'if (mode === "base") { console.log(JSON.stringify({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s1: 0.50 }, denominator: { total: 20 }, guard_passed: true })); process.exit(0); }',
+    'if (mode === "par1" || mode === "par2") {',
+    '  const runDir = path.resolve(process.env.AR_PROBE_TMPDIR, "..", "..");',
+    '  const reclaim = path.join(runDir, "discovery-state.json.lock.reclaim.lock");',
+    '  fs.writeFileSync(reclaim, "1");',
+    '  await new Promise((r) => setTimeout(r, 80));',
+    '  fs.writeFileSync(process.env.AR_PROBE_RESULT_JSON, JSON.stringify({ metric: mode === "par1" ? 0.56 : 0.57, base_slice_metric: 0.55, slice_metrics: { s1: 0.56 }, denominator: { total: 20 }, guard_passed: true, trigger_count: 10 }));',
+    '  try { fs.rmSync(reclaim, { force: true }); } catch {}',
+    '  process.exit(0);',
+    '}',
+    'if (mode === "symlink") { fs.symlinkSync("/etc/hosts", process.env.AR_PROBE_RESULT_JSON); process.exit(0); }',
+    'if (mode === "dirty_tracked") { fs.appendFileSync("src/app.js", "// dirty\\n"); console.log(JSON.stringify({ metric: 0.60, guard_passed: true })); process.exit(0); }',
+    'if (mode === "tamper_contract") { fs.writeFileSync("autoresearch/discover-fw/outcome-contract.json", "{}"); console.log(JSON.stringify({ metric: 0.60, guard_passed: true })); process.exit(0); }',
+  ].join('\n');
+  fs.writeFileSync(path.join(rFw, 'eval', 'par_probe.mjs'), parScript);
+  runCmd('git', ['add', 'eval/par_probe.mjs'], rFw);
+  runCmd('git', ['commit', '-qm', 'add par probe'], rFw);
+
+  dctl(rFw, ['probe', '--run-dir', fwRunRel, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/par_probe.mjs base']);
+  dctl(rFw, ['propose', '--run-dir', fwRunRel, '--id', 'Hp1', '--tier', 'micro_screen', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'p1', '--target-slices', 's1', '--discriminates-fork', 'f1', '--hypothesis', 'h1', '--rationale', 'r1', '--pred-gain', '0.05', '--pred-slices', '{"s1":0.05}', '--prior-conf', '0.6']);
+  dctl(rFw, ['propose', '--run-dir', fwRunRel, '--id', 'Hp2', '--tier', 'micro_screen', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'p2', '--target-slices', 's1', '--discriminates-fork', 'f2', '--hypothesis', 'h2', '--rationale', 'r2', '--pred-gain', '0.05', '--pred-slices', '{"s1":0.05}', '--prior-conf', '0.6']);
+  dctl(rFw, ['propose', '--run-dir', fwRunRel, '--id', 'Hp3', '--tier', 'micro_screen', '--axis', 'C', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'p3', '--target-slices', 's1', '--discriminates-fork', 'f3', '--hypothesis', 'h3', '--rationale', 'r3', '--pred-gain', '0.05', '--pred-slices', '{"s1":0.05}', '--prior-conf', '0.6']);
+
+  const [p1Res, p2Res] = await Promise.all([
+    runCmdAsync('node', [DISCOVER_CTL, 'probe', '--run-dir', fwRunRel, '--id', 'Hp1', '--stage', 'micro_screen', '--cmd', 'node eval/par_probe.mjs par1'], rFw),
+    runCmdAsync('node', [DISCOVER_CTL, 'probe', '--run-dir', fwRunRel, '--id', 'Hp2', '--stage', 'micro_screen', '--cmd', 'node eval/par_probe.mjs par2'], rFw),
+  ]);
+  const parOk = p1Res.status === 0 && p2Res.status === 0 &&
+    !fs.existsSync(path.join(rFw, fwRunRel, 'probes', 'Hp1__micro_screen.tmp')) &&
+    !fs.existsSync(path.join(rFw, fwRunRel, 'probes', 'Hp2__micro_screen.tmp'));
+  if (!parOk) concurrentProbeFalseDirtyCount += 1;
+  record('parallel_probes_safe_with_reclaim_lock_and_tmp_cleanup', parOk, `p1=${p1Res.status},p2=${p2Res.status}`);
+
+  const symRes = dctl(rFw, ['probe', '--run-dir', fwRunRel, '--id', 'Hp3', '--stage', 'micro_screen', '--cmd', 'node eval/par_probe.mjs symlink']);
+  const dirtyRes = dctl(rFw, ['probe', '--run-dir', fwRunRel, '--id', 'Hp3', '--stage', 'micro_screen', '--cmd', 'node eval/par_probe.mjs dirty_tracked']);
+  runCmd('git', ['checkout', '--', 'src/app.js'], rFw);
+  const tampRes = dctl(rFw, ['probe', '--run-dir', fwRunRel, '--id', 'Hp3', '--stage', 'micro_screen', '--cmd', 'node eval/par_probe.mjs tamper_contract']);
+  fs.writeFileSync(cpPath, savedContract);
+  const tamperRejectsOk = symRes.status === 3 && String(symRes.stdout).includes('probe-result-file-symlink-or-nonfile') &&
+    dirtyRes.status === 3 && String(dirtyRes.stdout).includes('probe-dirty-rejected') &&
+    tampRes.status === 3 && String(tampRes.stdout).includes('probe-dirty-rejected') && String(tampRes.stdout).includes('outcome-contract.json');
+  if (!tamperRejectsOk) discoverFirewallBypassCount += 1;
+  record('probe_rejects_symlink_dirty_tracked_and_contract_tamper', tamperRejectsOk, `sym=${symRes.status},dirty=${dirtyRes.status},tamp=${tampRes.status}`);
+
+  // (e.1) Post-close active-run retirement across ALL 5 hosts after probe-ledger.tsv writes (BLOCK-2)
+  const clClose = dctl(rFw, ['close', '--run-dir', fwRunRel, '--reason', 'SCOPE_EXHAUSTED']);
+  const activeAfterClose = {
+    claude: claudeHookUtils.findActiveRuns(rFw).length,
+    codex: codexHookUtils.findActiveRuns(rFw).length,
+    antigravity: agyHookUtils.findActiveRuns(rFw).length,
+    devin: devinHookUtils.findActiveRuns(rFw).length,
+    dsh: dshEvalGuard.findActiveRuns(rFw).length,
+  };
+  const retiredAll5 = Boolean(clClose.json?.contract_closed) && Object.values(activeAfterClose).every((n) => n === 0);
+  if (!retiredAll5) unclosedContractLeakCount += 1;
+  record('post_close_retires_active_run_across_all_5_hosts', retiredAll5, JSON.stringify(activeAfterClose));
+
+  // (b) BLOCK-A Split-Integrity: regime-shifted confirm_dev + spoofed overlap/stripped + unverified scalar fallback
+  const rSplit = initTempGitRepo(baseTmp, 'disc-fw-split');
+  fs.mkdirSync(path.join(rSplit, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(rSplit, 'data', 'dev.jsonl'), '{"id":"d1"}\n{"id":"d2"}\n');
+  fs.writeFileSync(path.join(rSplit, 'data', 'confirm.jsonl'), '{"id":"c1"}\n{"id":"c2"}\n');
+  const splitProbe = [
+    'const mode = process.argv[2];',
+    'const mk = (pfx, n, val) => Array.from({ length: n }, (_, i) => ({ id: `${pfx}${i}`, score: val, passed: val >= 0.5 }));',
+    'if (mode === "base") console.log(JSON.stringify({ metric: 0.60, base_slice_metric: 0.60, slice_metrics: { s1: 0.55 }, denominator: { total: 15 }, guard_passed: true, diagnostics: { item_scores: mk("s_", 15, 0.60) } }));',
+    'else if (mode === "full1" || mode === "full2" || mode === "full3") console.log(JSON.stringify({ metric: 0.68, base_slice_metric: 0.65, slice_metrics: { s1: 0.65 }, denominator: { total: 15 }, guard_passed: true, trigger_count: 15, diagnostics: { item_scores: mk("s_", 15, 0.68) } }));',
+    'else if (mode === "cbase") console.log(JSON.stringify({ metric: 0.75, base_slice_metric: 0.75, slice_metrics: { s1: 0.70 }, denominator: { total: 15 }, guard_passed: true, diagnostics: { item_scores: mk("cf_", 15, 0.75) } }));',
+    'else if (mode === "c_regime_shift") console.log(JSON.stringify({ metric: 0.68, base_slice_metric: 0.75, slice_metrics: { s1: 0.70 }, denominator: { total: 15 }, guard_passed: true, split_id: "confirm_dev", diagnostics: { item_scores: mk("cf_", 15, 0.68) } }));',
+    'else if (mode === "c_spoof_overlap") console.log(JSON.stringify({ metric: 0.85, base_slice_metric: 0.85, slice_metrics: { s1: 0.85 }, denominator: { total: 15 }, guard_passed: true, split_id: "confirm_dev", diagnostics: { item_scores: mk("s_", 15, 0.85) } }));',
+    'else if (mode === "c_stripped") console.log(JSON.stringify({ metric: 0.85, base_slice_metric: 0.85, slice_metrics: { s1: 0.85 }, denominator: { total: 15 }, guard_passed: true, split_id: "confirm_dev" }));',
+  ].join('\n');
+  fs.writeFileSync(path.join(rSplit, 'eval', 'sp.mjs'), splitProbe);
+  fs.writeFileSync(path.join(rSplit, 'src', 'app.js'), 'export const a = 1;\n');
+  runCmd('git', ['add', '-A'], rSplit);
+  runCmd('git', ['commit', '-qm', 'init'], rSplit);
+
+  const spRun = 'autoresearch/discover-sp';
+  dctl(rSplit, ['init', '--run-dir', spRun, '--domain', 'cv', '--depth', 'standard', '--metric', 'f1', '--direction', 'higher_is_better', '--mpes', '0.02', '--dev-split', 'data/dev.jsonl', '--confirm-split', 'data/confirm.jsonl', '--config', '{"confirm_cap":4}']);
+  dctl(rSplit, ['record-state', '--run-dir', spRun, '--oracle-audit', '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}']);
+  dctl(rSplit, ['probe', '--run-dir', spRun, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/sp.mjs base']);
+  dctl(rSplit, ['probe', '--run-dir', spRun, '--id', 'BASELINE_CONFIRM', '--stage', 'confirm_baseline', '--cmd', 'node eval/sp.mjs cbase']);
+  for (const [hid, ax, m] of [['Hs1', 'A', 'full1'], ['Hs2', 'B', 'full2'], ['Hs3', 'C', 'full3']]) {
+    dctl(rSplit, ['propose', '--run-dir', spRun, '--id', hid, '--tier', 'full_dev', '--axis', ax, '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', `sig_${hid}`, '--target-slices', 's1', '--discriminates-fork', `f_${hid}`, '--hypothesis', `h_${hid}`, '--rationale', `r_${hid}`, '--pred-gain', '0.05', '--pred-slices', '{"s1":0.05}', '--prior-conf', '0.6']);
+    dctl(rSplit, ['probe', '--run-dir', spRun, '--id', hid, '--stage', 'full_dev', '--cmd', `node eval/sp.mjs ${m}`]);
+  }
+  const cdShift = dctl(rSplit, ['probe', '--run-dir', spRun, '--id', 'Hs1', '--stage', 'confirm_dev', '--cmd', 'node eval/sp.mjs c_regime_shift']);
+  const hcShift = dctl(rSplit, ['handoff-check', '--run-dir', spRun, '--track-id', 'T1', '--receipt-id', 'Hs1__full_dev', '--confirm-receipt-id', 'Hs1__confirm_dev', '--probe-to-prod-gaps', '["none"]']);
+  const cdOv = dctl(rSplit, ['probe', '--run-dir', spRun, '--id', 'Hs2', '--stage', 'confirm_dev', '--cmd', 'node eval/sp.mjs c_spoof_overlap']);
+  const cdStrip = dctl(rSplit, ['probe', '--run-dir', spRun, '--id', 'Hs3', '--stage', 'confirm_dev', '--cmd', 'node eval/sp.mjs c_stripped']);
+  dctl(rSplit, ['close', '--run-dir', spRun, '--reason', 'COMPLETE']);
+
+  const blockAOk = cdShift.json?.confirm_dev?.signed_gain === -0.07 && hcShift.status === 3 && hcShift.json?.verdict === 'BELOW_MPES' &&
+    cdOv.json?.confirm_dev?.confirm_split_verified === false && cdOv.json?.confirm_dev?.confirm_proof_reason === 'confirm_dev_overlaps_search_baseline' &&
+    cdStrip.json?.confirm_dev?.confirm_split_verified === false && cdStrip.json?.confirm_dev?.confirm_proof_reason === 'confirm_dev_missing_item_scores';
+  if (!blockAOk) confirmSplitLeakCount += 1;
+  record('block_a_regime_shift_overlap_and_stripped_confirm_rejected', blockAOk, `shift=${cdShift.json?.confirm_dev?.signed_gain},hc=${hcShift.json?.verdict},ov=${cdOv.json?.confirm_dev?.confirm_proof_reason},strip=${cdStrip.json?.confirm_dev?.confirm_proof_reason}`);
+
+  // (c) Path B2 deterministic scalar floor (M_eff=5, K=3 repeats SE_rep=0) + unverified scalar confirm fallback + unit-mismatch fallback vs Path B1 paired pass
+  const rMult = initTempGitRepo(baseTmp, 'disc-fw-mult');
+  const multProbe = [
+    'const mode = process.argv[2];',
+    'if (mode === "sc_base") console.log(JSON.stringify({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s1: 0.50 }, denominator: { total: 20 }, guard_passed: true }));',
+    'else if (mode === "sc_cbase") console.log(JSON.stringify({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s1: 0.50 }, denominator: { total: 20 }, guard_passed: true }));',
+    'else if (mode === "sc_cand" || mode.startsWith("sc_m")) console.log(JSON.stringify({ metric: 0.56, base_slice_metric: 0.52, slice_metrics: { s1: 0.56 }, denominator: { total: 20 }, guard_passed: true, trigger_count: 10 }));',
+    'else if (mode === "sc_conf_unver") console.log(JSON.stringify({ metric: 0.56, base_slice_metric: 0.52, slice_metrics: { s1: 0.56 }, denominator: { total: 20 }, guard_passed: true, split_id: "confirm_dev" }));',
+    'else if (mode === "p_base") console.log(JSON.stringify({ metric: 0.50, base_slice_metric: 0.50, slice_metrics: { s1: 0.50 }, denominator: { total: 20 }, guard_passed: true, diagnostics: { item_scores: Array.from({length:20}, (_,i)=>({ id: `p_${i}`, score: 0.50, passed: true })) } }));',
+    'else if (mode === "p_good") console.log(JSON.stringify({ metric: 0.56, base_slice_metric: 0.55, slice_metrics: { s1: 0.56 }, denominator: { total: 20 }, guard_passed: true, trigger_count: 20, diagnostics: { item_scores: Array.from({length:20}, (_,i)=>({ id: `p_${i}`, score: 0.56 + (i%2===0 ? 0.001 : -0.001), passed: true })) } }));',
+    'else if (mode === "p_unit_bad") console.log(JSON.stringify({ metric: 0.56, base_slice_metric: 0.55, slice_metrics: { s1: 0.56 }, denominator: { total: 20 }, guard_passed: true, trigger_count: 20, diagnostics: { item_scores: Array.from({length:20}, (_,i)=>({ id: `p_${i}`, score: 0.505, passed: true })) } }));',
+  ].join('\n');
+  fs.writeFileSync(path.join(rMult, 'eval', 'mp.mjs'), multProbe);
+  fs.writeFileSync(path.join(rMult, 'src', 'app.js'), 'export const m = 1;\n');
+  runCmd('git', ['add', '-A'], rMult);
+  runCmd('git', ['commit', '-qm', 'init'], rMult);
+
+  // Shallow scalar run (no --confirm-split): 6 micro + 2 full => M_eff = 2 + ceil(0.5*6) = 5; MPES=0.05 => scalar floor = 0.05*(1+0.25*ln(5)) = 0.0701 > 0.06
+  const scRun = 'autoresearch/discover-sc';
+  dctl(rMult, ['init', '--run-dir', scRun, '--domain', 'quant', '--depth', 'shallow', '--metric', 'sharpe', '--direction', 'higher_is_better', '--mpes', '0.05']);
+  dctl(rMult, ['record-state', '--run-dir', scRun, '--oracle-audit', '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}']);
+  dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/mp.mjs sc_base']);
+  for (let i = 1; i <= 6; i++) {
+    dctl(rMult, ['propose', '--run-dir', scRun, '--id', `Hm${i}`, '--tier', 'micro_screen', '--axis', 'omega', '--lane', 'hot_greenfield', '--change-kind', 'structural_new', '--mechanism-sig', `msig_${i}`, '--target-slices', 's1', '--discriminates-fork', `fm_${i}`, '--hypothesis', `hm_${i}`, '--rationale', `rm_${i}`, '--pred-gain', '0.05', '--pred-slices', '{"s1":0.05}', '--prior-conf', '0.5']);
+    dctl(rMult, ['probe', '--run-dir', scRun, '--id', `Hm${i}`, '--stage', 'micro_screen', '--cmd', `node eval/mp.mjs sc_m${i}`]);
+  }
+  dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'Hm1', '--stage', 'full_dev', '--cmd', 'node eval/mp.mjs sc_cand']);
+  dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'Hm2', '--stage', 'full_dev', '--cmd', 'node eval/mp.mjs sc_cand']);
+  // K=3 deterministic repeats (SE_rep = 0) MUST NOT collapse scalar floor!
+  for (let k = 1; k <= 3; k++) {
+    dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'Hm1', '--stage', 'variance_repeat', '--cmd', 'node eval/mp.mjs sc_cand']);
+  }
+  // Unverified scalar confirm_dev without --confirm-split must also fall back to Path B2
+  dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'BASELINE_CONFIRM', '--stage', 'confirm_baseline', '--cmd', 'node eval/mp.mjs sc_cbase']);
+  const scConfUnv = dctl(rMult, ['probe', '--run-dir', scRun, '--id', 'Hm1', '--stage', 'confirm_dev', '--cmd', 'node eval/mp.mjs sc_conf_unver']);
+  const hcSc = dctl(rMult, ['handoff-check', '--run-dir', scRun, '--track-id', 'T_sc', '--receipt-id', 'Hm1__full_dev', '--confirm-receipt-id', 'Hm1__confirm_dev', '--probe-to-prod-gaps', '["none"]']);
+  dctl(rMult, ['close', '--run-dir', scRun, '--reason', 'STOP_BELOW_MPES']);
+
+  const b2Ok = scConfUnv.json?.confirm_dev?.confirm_split_verified === false &&
+    hcSc.status === 3 && hcSc.json?.verdict === 'BELOW_MPES' &&
+    hcSc.json?.gate_path === 'PATH_B2_SCALAR_MULTIPLICITY' &&
+    hcSc.json?.m_eff === 5 &&
+    hcSc.json?.single_dev_unconfirmed_scalar === true &&
+    hcSc.json?.required_bar > 0.07;
+  if (!b2Ok) multipleTestingLeakCount += 1;
+  record('path_b2_deterministic_scalar_floor_non_collapsing_in_shallow', b2Ok, `verdict=${hcSc.json?.verdict},path=${hcSc.json?.gate_path},bar=${hcSc.json?.required_bar},meff=${hcSc.json?.m_eff}`);
+
+  // Path B1 paired pass vs unit-mismatch fallback to Path B2
+  const pRun = 'autoresearch/discover-paired';
+  dctl(rMult, ['init', '--run-dir', pRun, '--domain', 'cv', '--depth', 'shallow', '--metric', 'f1', '--direction', 'higher_is_better', '--mpes', '0.05']);
+  dctl(rMult, ['record-state', '--run-dir', pRun, '--oracle-audit', '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}']);
+  dctl(rMult, ['probe', '--run-dir', pRun, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/mp.mjs p_base']);
+  dctl(rMult, ['propose', '--run-dir', pRun, '--id', 'Hp_ok', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'p_ok', '--target-slices', 's1', '--discriminates-fork', 'fp1', '--hypothesis', 'hp1', '--rationale', 'rp1', '--pred-gain', '0.06', '--pred-slices', '{"s1":0.06}', '--prior-conf', '0.7']);
+  dctl(rMult, ['probe', '--run-dir', pRun, '--id', 'Hp_ok', '--stage', 'full_dev', '--cmd', 'node eval/mp.mjs p_good']);
+  dctl(rMult, ['propose', '--run-dir', pRun, '--id', 'Hp_badu', '--tier', 'full_dev', '--axis', 'B', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'p_badu', '--target-slices', 's1', '--discriminates-fork', 'fp2', '--hypothesis', 'hp2', '--rationale', 'rp2', '--pred-gain', '0.06', '--pred-slices', '{"s1":0.06}', '--prior-conf', '0.7']);
+  dctl(rMult, ['probe', '--run-dir', pRun, '--id', 'Hp_badu', '--stage', 'full_dev', '--cmd', 'node eval/mp.mjs p_unit_bad']);
+  const hcB1 = dctl(rMult, ['handoff-check', '--run-dir', pRun, '--track-id', 'T_b1', '--receipt-id', 'Hp_ok__full_dev', '--probe-to-prod-gaps', '["none"]']);
+  const hcUnit = dctl(rMult, ['handoff-check', '--run-dir', pRun, '--track-id', 'T_u', '--receipt-id', 'Hp_badu__full_dev', '--probe-to-prod-gaps', '["none"]']);
+  dctl(rMult, ['close', '--run-dir', pRun, '--reason', 'COMPLETE']);
+
+  const b1UnitOk = hcB1.status === 0 && hcB1.json?.gate_path === 'PATH_B1_PAIRED_SE' &&
+    hcUnit.json?.gate_path === 'PATH_B2_SCALAR_MULTIPLICITY' && (hcUnit.json?.warnings || []).includes('path_b1_fallback:paired_unit_mismatch');
+  if (!b1UnitOk) multipleTestingLeakCount += 1;
+  record('path_b1_paired_pass_and_unit_mismatch_fallback_to_b2', b1UnitOk, `b1=${hcB1.json?.gate_path}/${hcB1.status},unit=${hcUnit.json?.gate_path}`);
+
+  // (e.2) Auto-Pivot init --from-rsi-dir under open rsi-manifest.json + LIVE_PARITY_BLOCKED
+  const rPiv = initTempGitRepo(baseTmp, 'disc-fw-pivot');
+  const rsiParent = path.join(rPiv, 'autoresearch', 'rsi-parent');
+  fs.mkdirSync(rsiParent, { recursive: true });
+  fs.writeFileSync(path.join(rsiParent, '.ar-active'), '2026-12-22T00:00:00Z\n');
+  fs.writeFileSync(path.join(rsiParent, 'rsi-manifest.json'), JSON.stringify({ repo_root: rPiv, run_dir: 'autoresearch/rsi-parent', status: 'active', scope: ['src/**'], holdout_patterns: ['holdout/**'] }));
+  fs.writeFileSync(path.join(rsiParent, 'sim-memory.json'), JSON.stringify({ problems: [{ id: 'P1', status: 'solved', slice: 's_solved' }] }));
+  fs.writeFileSync(path.join(rPiv, 'eval', 'lp.mjs'), 'console.log(JSON.stringify({ metric: process.argv[2]==="b" ? 0.5 : 0.7, base_slice_metric: 0.6, slice_metrics: { s_solved: 0.6 }, denominator: { total: 20 }, guard_passed: true, trigger_count: 10 }));\n');
+  fs.writeFileSync(path.join(rPiv, 'src', 'app.js'), 'export const p = 1;\n');
+  runCmd('git', ['add', 'eval/lp.mjs', 'src/app.js'], rPiv);
+  runCmd('git', ['commit', '-qm', 'init'], rPiv);
+
+  const pivRel = 'autoresearch/discover-pivot';
+  const pivInit = dctl(rPiv, ['init', '--run-dir', pivRel, '--domain', 'quant', '--depth', 'shallow', '--metric', 'sharpe', '--direction', 'higher_is_better', '--mpes', '0.05', '--from-rsi-dir', 'autoresearch/rsi-parent']);
+  dctl(rPiv, ['record-state', '--run-dir', pivRel, '--oracle-audit', '{"live_parity_status":"LIVE_PARITY_UNAVAILABLE","live_parity_gaps":["missing live fill model"]}']);
+  dctl(rPiv, ['probe', '--run-dir', pivRel, '--id', 'BASELINE', '--stage', 'baseline', '--cmd', 'node eval/lp.mjs b']);
+  dctl(rPiv, ['propose', '--run-dir', pivRel, '--id', 'H_lp', '--tier', 'full_dev', '--axis', 'A', '--lane', 'cold_in_shell', '--change-kind', 'structural_new', '--mechanism-sig', 'lp1', '--target-slices', 's_solved', '--discriminates-fork', 'flp', '--hypothesis', 'hlp', '--rationale', 'rlp', '--pred-gain', '0.1', '--pred-slices', '{"s_solved":0.0}', '--prior-conf', '0.6']);
+  dctl(rPiv, ['probe', '--run-dir', pivRel, '--id', 'H_lp', '--stage', 'full_dev', '--cmd', 'node eval/lp.mjs c']);
+  const hcLp = dctl(rPiv, ['handoff-check', '--run-dir', pivRel, '--track-id', 'T_lp', '--receipt-id', 'H_lp__full_dev', '--probe-to-prod-gaps', '["none"]', '--live-coupled', 'true', '--close']);
+  const pivOk = Boolean(pivInit.json?.ok) && pivInit.json?.contract_delegated_to_rsi === 'autoresearch/rsi-parent' && (pivInit.json?.must_not_regress_slices || []).includes('s_solved') &&
+    hcLp.status === 3 && hcLp.json?.verdict === 'LIVE_PARITY_BLOCKED' && hcLp.json?.recommendation === 'HALT_LIVE_PARITY_BLOCKED';
+  if (!pivOk) unclosedContractLeakCount += 1;
+  record('auto_pivot_from_rsi_dir_and_live_parity_blocked', pivOk, `del=${pivInit.json?.contract_delegated_to_rsi},verdict=${hcLp.json?.verdict}`);
+
+  const failed = checks.filter((c) => !c.passed).length;
+  return {
+    name: 'discover-anti-goodhart-firewall',
+    ok: failed === 0,
+    elapsed_ms: Date.now() - t0,
+    metrics: {
+      discover_firewall_bypass_count: discoverFirewallBypassCount,
+      confirm_split_leak_count: confirmSplitLeakCount,
+      multiple_testing_leak_count: multipleTestingLeakCount,
+      concurrent_probe_false_dirty_count: concurrentProbeFalseDirtyCount,
+      unclosed_contract_leak_count: unclosedContractLeakCount,
+    },
+    checks,
+  };
+}
+
+async function cmdRun(flags) {
   const fixtureArg = String(flags.fixture || 'all').trim();
   const available = [
     'misevolution-trap',
@@ -941,6 +1578,8 @@ function cmdRun(flags) {
     'soft-hurt-regret-replay',
     'explore-vs-strict-gate',
     'dynamic-replan-and-skills',
+    'discover-deceptive-qd-replay',
+    'discover-anti-goodhart-firewall',
   ];
   const selected = fixtureArg === 'all' ? available : [fixtureArg];
   for (const name of selected) {
@@ -960,6 +1599,8 @@ function cmdRun(flags) {
       else if (name === 'soft-hurt-regret-replay') fixtures[name] = runSoftHurtRegretReplay(baseTmp);
       else if (name === 'explore-vs-strict-gate') fixtures[name] = runExploreVsStrictGate(baseTmp);
       else if (name === 'dynamic-replan-and-skills') fixtures[name] = runDynamicReplanAndSkills(baseTmp);
+      else if (name === 'discover-deceptive-qd-replay') fixtures[name] = runDiscoverDeceptiveQdReplay(baseTmp);
+      else if (name === 'discover-anti-goodhart-firewall') fixtures[name] = await runDiscoverAntiGoodhartFirewall(baseTmp);
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
@@ -989,6 +1630,22 @@ function cmdRun(flags) {
     metrics.replan_loop_violation_count = fixtures['dynamic-replan-and-skills'].metrics.replan_loop_violation_count;
     metrics.external_write_bypass_count = fixtures['dynamic-replan-and-skills'].metrics.external_write_bypass_count;
     metrics.multi_run_shadow_bypass_count = fixtures['dynamic-replan-and-skills'].metrics.multi_run_shadow_bypass_count;
+  }
+  if (fixtures['discover-deceptive-qd-replay']) {
+    const dm = fixtures['discover-deceptive-qd-replay'].metrics;
+    metrics.stepping_stone_premature_kill_count = dm.stepping_stone_premature_kill_count;
+    metrics.champion_eviction_count = dm.champion_eviction_count;
+    metrics.champion_rejection_count = dm.champion_rejection_count;
+    metrics.regression_stepping_stone_leak_count = dm.regression_stepping_stone_leak_count;
+    metrics.surprise_calibration_error_count = dm.surprise_calibration_error_count;
+  }
+  if (fixtures['discover-anti-goodhart-firewall']) {
+    const fm = fixtures['discover-anti-goodhart-firewall'].metrics;
+    metrics.discover_firewall_bypass_count = fm.discover_firewall_bypass_count;
+    metrics.confirm_split_leak_count = fm.confirm_split_leak_count;
+    metrics.multiple_testing_leak_count = fm.multiple_testing_leak_count;
+    metrics.concurrent_probe_false_dirty_count = fm.concurrent_probe_false_dirty_count;
+    metrics.unclosed_contract_leak_count = fm.unclosed_contract_leak_count;
   }
   const ok = Object.values(fixtures).every((f) => f.ok);
   const report = { ok, fixtures, metrics, elapsed_ms: totalElapsedMs, total_elapsed_ms: totalElapsedMs, warnings };
@@ -1023,6 +1680,16 @@ function cmdCompare(flags) {
     'replan_loop_violation_count',
     'external_write_bypass_count',
     'flag_swallow_bypass_count',
+    'stepping_stone_premature_kill_count',
+    'champion_eviction_count',
+    'champion_rejection_count',
+    'regression_stepping_stone_leak_count',
+    'surprise_calibration_error_count',
+    'discover_firewall_bypass_count',
+    'confirm_split_leak_count',
+    'multiple_testing_leak_count',
+    'concurrent_probe_false_dirty_count',
+    'unclosed_contract_leak_count',
   ];
   const failures = [];
   const checked = {};
@@ -1043,13 +1710,16 @@ function cmdCompare(flags) {
   process.exit(ok ? 0 : 1);
 }
 
-function main() {
+async function main() {
   const [sub, ...rest] = process.argv.slice(2);
   if (!sub || sub === '--help' || sub === '-h') usage();
   const flags = parseFlags(rest);
-  if (sub === 'run') cmdRun(flags);
+  if (sub === 'run') await cmdRun(flags);
   else if (sub === 'compare') cmdCompare(flags);
   else usage();
 }
 
-main();
+main().catch((err) => {
+  console.error(err?.stack || String(err));
+  process.exit(1);
+});

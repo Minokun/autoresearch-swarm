@@ -1,0 +1,4 @@
+{
+  "name": "discover-anti-goodhart-firewall",
+  "description": "Offline zero-LLM replay verifying all 5 host hooks on split_mode=none DEFAULT_PROTECTED_RE read/write/inline/CLI blocking, corrupt non-object contract fail-closed, Path-A regime-shift & overlap rejection, Path-B2 non-collapsing deterministic scalar floor vs Path-B1 paired pass, parallel probe safety, post-close active-run retirement across all 5 hosts, Auto-Pivot init --from-rsi-dir, and LIVE_PARITY_BLOCKED."
+}

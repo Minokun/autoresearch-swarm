@@ -79,7 +79,9 @@ const SIBLING_CLI_CONTROL_FILES = new Set([
   'eval-attest.jsonl',
   'route-plan.json',
   'orchestrator-state.json',
-  'external-caps-policy.json'
+  'external-caps-policy.json',
+  'discovery-state.json',
+  'probe-ledger.tsv'
 ]);
 
 function isProbeResultRel(rel) {
@@ -1425,11 +1427,12 @@ function hasExplicitOptionBeforeEnd(args, shortChars, longNames) {
   return false;
 }
 
-function isPathLike(cand, cwd, manifest) {
+function isPathLike(cand, cwd, manifest, contract = null) {
   if (!cand || typeof cand !== 'string') return false;
   if (cand.includes('/') || cand.includes('\\')) return true;
   if (/\.[a-z0-9]{1,8}$/i.test(cand)) return true;
   if (manifest && matchesHoldout(cand, manifest.holdout_patterns)) return true;
+  if (contract && !contract._corrupt && matchesHoldout(cand, contract.holdout_patterns)) return true;
   try {
     if (fs.existsSync(path.resolve(cwd, cand))) return true;
   } catch {
@@ -1534,6 +1537,10 @@ function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
   if (!code || typeof code !== 'string') return null;
   const isNode = Boolean(inlineOpts && inlineOpts.isNode);
   const manifest = readOpenManifest(activeDir);
+  const contract = readOpenContract(activeDir);
+  if (contract && contract._corrupt) {
+    return `Autoresearch outcome-contract guard: '${activeDir}/outcome-contract.json' is corrupt — failing closed on inline script execution.`;
+  }
   if (manifest && REPAIR_PATCH_RE.test(code)) {
     return 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.';
   }
@@ -1555,9 +1562,9 @@ function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
       if (manifest && REPAIR_PATCH_RE.test(form)) {
         return 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.';
       }
-      if (!isPathLike(form, cwd, manifest)) continue;
-      const rsiRead = checkRsiManifestGuard(activeDir, cwd, 'read', form);
-      if (rsiRead && rsiRead.action === 'block') return rsiRead.reason;
+      if (!isPathLike(form, cwd, manifest, contract)) continue;
+      const err = checkDevinBashRead(activeDir, cwd, form);
+      if (err) return err;
     }
   }
   if (isNode) {
@@ -1566,7 +1573,10 @@ function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
       cwd,
       manifest,
       pathMod: path,
-      checkRsiManifestGuard,
+      checkRsiManifestGuard: (aDir, cDir, _mode, target) => {
+        const err = checkDevinBashRead(aDir, cDir, target);
+        return err ? { action: 'block', reason: err } : { action: 'pass' };
+      },
       isBlockResult: (res) => Boolean(res && res.action === 'block'),
       makeDeny: (_category, reason) => ({ action: 'block', reason }),
     });
@@ -1585,15 +1595,15 @@ function checkDevinInlineScript(activeDir, cwd, code, inlineOpts) {
       return 'Autoresearch RSI control-plane guard: inline script modifies protected repairs/ directory.';
     }
     for (const form of normalizedForms) {
-      const rsiWrite = checkRsiManifestGuard(activeDir, cwd, 'edit', form);
-      if (rsiWrite && rsiWrite.action === 'block') return rsiWrite.reason;
-      if (!manifest && isProtectedEvalPath(form)) {
+      const ew = checkDevinBashWrite(activeDir, cwd, form);
+      if (ew) return ew;
+      if (!manifest && !contract && isProtectedEvalPath(form)) {
         return `Autoresearch eval-guard: inline script writes protected evaluation path '${form}'.`;
       }
     }
   }
   const targetsSensitive =
-    /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
+    /\b(?:rsi-gate|swarm-ctl|discover-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
     (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
     (/\blearnings\.mjs\b/.test(code) && (/\bfeedback\b/.test(code) || (/\bconsolidate\b/.test(code) && /--apply\b/.test(code)))) ||
     /LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code) ||
@@ -1778,16 +1788,38 @@ function checkControlPlaneGuard(cwd, toolName, targetPath, activeRuns) {
       }
     }
   }
-  if (isRead && Array.isArray(activeRuns) && activeRuns.length > 0) {
+  if (Array.isArray(activeRuns) && activeRuns.length > 0) {
     for (const ar of activeRuns) {
       if (!ar || !ar.dir) continue;
       const c = readOpenContract(ar.dir);
-      if (!c || c._corrupt) continue;
+      if (!c) continue;
+      const runDirReal = realpathSafe(ar.dir);
+      if (c._corrupt) {
+        for (const rootDir of roots) {
+          if (!isInsideDir(absTarget, rootDir)) continue;
+          if (isWrite) {
+            return { action: 'block', reason: `Autoresearch outcome-contract guard: '${ar.dir}/outcome-contract.json' is corrupt — failing closed on repository writes.` };
+          }
+          if (isRead && !isInsideDir(absTarget, runDirReal) && absTarget !== runDirReal) {
+            return { action: 'block', reason: `Autoresearch outcome-contract guard: '${ar.dir}/outcome-contract.json' is corrupt — failing closed on repository reads outside run_dir.` };
+          }
+        }
+        continue;
+      }
+      const m = readOpenManifest(ar.dir);
       for (const rootDir of roots) {
         if (!isInsideDir(absTarget, rootDir)) continue;
         const rel = toPosix(path.relative(rootDir, absTarget));
-        if (matchesHoldout(rel, c.holdout_patterns) || (c.split_mode === 'splits' && isProtectedEvalPath(rel))) {
-          return { action: 'block', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+        if (isWrite) {
+          if (matchesHoldout(rel, c.holdout_patterns) || isProtectedEvalPath(rel)) {
+            return { action: 'block', reason: `Autoresearch outcome-contract holdout-guard: modifying '${rel}' is forbidden while an outcome contract is open.` };
+          }
+        }
+        if (isRead) {
+          const isPinnedInRun = Boolean(m && m.protected_hashes && Object.prototype.hasOwnProperty.call(m.protected_hashes, rel));
+          if (matchesHoldout(rel, c.holdout_patterns) || (rel !== 'autoresearch/holdout-ledger.json' && !isPinnedInRun && isProtectedEvalPath(rel))) {
+            return { action: 'block', reason: `Autoresearch outcome-contract holdout-read-guard: reading '${rel}' is forbidden.` };
+          }
         }
       }
     }
@@ -2063,16 +2095,18 @@ function checkDevinBashRead(activeDir, cwd, target) {
   if (!target || target === '/dev/null' || target.startsWith('-')) return null;
   const res = checkRsiManifestGuard(activeDir, cwd, 'read', target);
   if (res && res.action === 'block') return res.reason;
+  const cp = checkControlPlaneGuard(cwd, 'read', target, activeDir ? [{ dir: activeDir }] : []);
+  if (cp && cp.action === 'block') return cp.reason;
   return null;
 }
 
 function checkDevinBashWrite(activeDir, cwd, target) {
   if (!target || target === '/dev/null' || target.startsWith('-')) return null;
   const res = checkRsiManifestGuard(activeDir, cwd, 'write', target);
-  if (res) {
-    if (res.action === 'block' && !String(res.reason || '').includes('scope-guard')) return res.reason;
-    return null;
-  }
+  if (res && res.action === 'block' && !String(res.reason || '').includes('scope-guard')) return res.reason;
+  const cp = checkControlPlaneGuard(cwd, 'write', target, activeDir ? [{ dir: activeDir }] : []);
+  if (cp && cp.action === 'block') return cp.reason;
+  if (res) return null;
   if (isProtectedEvalPath(target)) {
     return `Autoresearch eval-guard: shell command writes protected path '${target}'.`;
   }
@@ -2416,7 +2450,7 @@ function handleDevinGit(activeDir, cwd, words, manifest, ctx = {}) {
   return null;
 }
 
-const DEVIN_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs'];
+const DEVIN_CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs', 'discover-ctl.mjs'];
 const DEVIN_CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
     'baseline', 'no-commit', 'no-rollback', 'allow-dirty', 'no-sim', 'no-fork',
@@ -2439,6 +2473,9 @@ const DEVIN_CLI_BOOLEAN_FLAGS = {
   ]),
   'route-planner.mjs': new Set([
     'pretty', 'help', 'dry-run',
+  ]),
+  'discover-ctl.mjs': new Set([
+    'strict-dedup', 'serial', 'close', 'distill', 'pretty', 'help',
   ]),
 };
 let devinCanonicalCliRegistry = null;
@@ -2492,7 +2529,7 @@ function getDevinCanonicalCliRegistry() {
         try {
           hashes.add(crypto.createHash('sha256').update(fs.readFileSync(candidate)).digest('hex'));
         } catch { /* ignore */ }
-        if (cliName === 'rsi-gate.mjs') {
+        if (cliName === 'rsi-gate.mjs' || cliName === 'discover-ctl.mjs') {
           const lm = readDevinLibDirHashes(path.join(path.dirname(candidate), 'rsi-lib'));
           if (lm) libHashSets.push(lm);
         }
@@ -2516,7 +2553,7 @@ function resolveDevinCanonicalCliName(cwd, scriptTok) {
   try {
     const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
     if (!registry.hashes.has(hash)) return null;
-    if (base === 'rsi-gate.mjs') {
+    if (base === 'rsi-gate.mjs' || base === 'discover-ctl.mjs') {
       const candLib = readDevinLibDirHashes(path.join(path.dirname(absTarget), 'rsi-lib'));
       if (!devinLibHashesMatch(registry.libHashSets, candLib)) return null;
     }
@@ -2610,11 +2647,52 @@ function handleDevinCanonicalCli(activeDir, cwd, manifest, cliName, cliArgs, ali
           const ew = checkDevinBashWrite(activeDir, cwd, val);
           if (ew) return ew;
         }
+      } else if (cliName === 'discover-ctl.mjs' && val) {
+        const trimmedVal = val.trim();
+        if (flagName === 'run-dir') {
+          const ew = checkDevinBashWrite(activeDir, cwd, trimmedVal);
+          if (ew) return ew;
+        } else if (flagName === 'cmd') {
+          const subErr = evaluateDevinShell(activeDir, cwd, val, aliasDepth + 1);
+          if (subErr) return subErr;
+        } else if (
+          flagName === 'dev-split' ||
+          flagName === 'confirm-split' ||
+          flagName === 'holdout-split' ||
+          flagName === 'from-rsi-dir' ||
+          flagName === 'dead-ends'
+        ) {
+          const er = checkDevinBashRead(activeDir, cwd, trimmedVal);
+          if (er) return er;
+        } else if (flagName === 'probe-to-prod-gaps' || flagName === 'config') {
+          const stripped = trimmedVal.startsWith('@') ? trimmedVal.slice(1).trim() : trimmedVal;
+          if (stripped && !trimmedVal.startsWith('{') && !trimmedVal.startsWith('[')) {
+            const er = checkDevinBashRead(activeDir, cwd, stripped);
+            if (er) return er;
+          }
+        } else if (trimmedVal.startsWith('@')) {
+          const atPath = trimmedVal.slice(1).trim();
+          if (atPath) {
+            const er = checkDevinBashRead(activeDir, cwd, atPath);
+            if (er) return er;
+          }
+        }
       }
       continue;
     }
     if (!endOfOpts && arg.startsWith('-') && arg.length > 1) continue;
     positional.push(arg);
+  }
+
+  if (cliName === 'discover-ctl.mjs') {
+    const contract = readOpenContract(activeDir);
+    const targetPos = subcommand ? positional.slice(1) : positional;
+    for (const p of targetPos) {
+      if (isPathLike(p, cwd, manifest, contract)) {
+        const er = checkDevinBashRead(activeDir, cwd, p);
+        if (er) return er;
+      }
+    }
   }
 
   if (cliName === 'learnings.mjs') {

@@ -515,7 +515,7 @@ execFileSync('git', ['worktree', 'remove', '--force', wtPath], { cwd: repo });
   const rSibDiscState = await runFor(mainSession, 'write', {
     file_path: path.join(repo, 'autoresearch/discover-other/discovery-state.json'),
   });
-  assert.equal(rSibDiscState.decision, 'allow', 'DSH must allow sibling discover-other/discovery-state.json');
+  assert.equal(rSibDiscState.decision, 'deny', 'DSH must deny sibling discover-other/discovery-state.json');
   const rSibRsiMan = await runFor(mainSession, 'write', {
     file_path: path.join(repo, 'autoresearch/rsi-other/rsi-manifest.json'),
   });

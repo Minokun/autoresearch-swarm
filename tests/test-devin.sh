@@ -245,7 +245,7 @@ assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks write on ho
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/discover-other/discovery-report.md\"}")" "$TMP_RSI")
 assert_eq '{}' "$OUT" "eval-guard RSI: allows sibling discover-other/discovery-report.md"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/discover-other/discovery-state.json\"}")" "$TMP_RSI")
-assert_eq '{}' "$OUT" "eval-guard RSI: allows sibling discover-other/discovery-state.json"
+assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks sibling discover-other/discovery-state.json"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/rsi-other/rsi-manifest.json\"}")" "$TMP_RSI")
 assert_contains 'control-plane guard' "$OUT" "eval-guard RSI: blocks sibling rsi-other/rsi-manifest.json"
 OUT=$(run_hook eval-guard.cjs "$(rsi_json write "{\"file_path\":\"$TMP_RSI/autoresearch/rsi-other/stage-ledger.json\"}")" "$TMP_RSI")

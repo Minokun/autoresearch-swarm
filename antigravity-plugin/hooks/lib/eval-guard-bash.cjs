@@ -1186,7 +1186,7 @@ function checkPureReadOnlyNodeFsCode(code, ctx) {
   return { ok: true, denyResult: null };
 }
 
-const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs'];
+const CANONICAL_CLI_NAMES = ['rsi-gate.mjs', 'swarm-ctl.mjs', 'learnings.mjs', 'fork-select.mjs', 'route-planner.mjs', 'discover-ctl.mjs'];
 
 const CLI_BOOLEAN_FLAGS = {
   'rsi-gate.mjs': new Set([
@@ -1210,6 +1210,9 @@ const CLI_BOOLEAN_FLAGS = {
   ]),
   'route-planner.mjs': new Set([
     'pretty', 'help', 'dry-run',
+  ]),
+  'discover-ctl.mjs': new Set([
+    'strict-dedup', 'serial', 'close', 'distill', 'pretty', 'help',
   ]),
 };
 
@@ -1451,7 +1454,9 @@ function createBashEvaluator(deps) {
     shellSegmentsWithEnv,
     realpathSafe,
     readOpenManifest,
+    readOpenContract,
     checkRsiManifestGuard,
+    checkControlPlaneGuard,
     matchesHoldout,
     isProtectedEvalPath,
     CONTROL_PLANE_FILES,
@@ -1512,7 +1517,7 @@ function createBashEvaluator(deps) {
           } catch {
             // ignore unreadable
           }
-          if (cliName === 'rsi-gate.mjs') {
+          if (cliName === 'rsi-gate.mjs' || cliName === 'discover-ctl.mjs') {
             const lm = readLibDirHashes(path.join(path.dirname(candidate), 'rsi-lib'));
             if (lm) libHashSets.push(lm);
           }
@@ -1540,7 +1545,7 @@ function createBashEvaluator(deps) {
     try {
       const hash = crypto.createHash('sha256').update(fs.readFileSync(absTarget)).digest('hex');
       if (!registry.hashes.has(hash)) return null;
-      if (base === 'rsi-gate.mjs') {
+      if (base === 'rsi-gate.mjs' || base === 'discover-ctl.mjs') {
         const candLib = readLibDirHashes(path.join(path.dirname(absTarget), 'rsi-lib'));
         if (!libHashesMatch(registry.libHashSets, candLib)) return null;
       }
@@ -1550,11 +1555,12 @@ function createBashEvaluator(deps) {
     }
   }
 
-  function isPathLike(cand, cwd, manifest) {
+  function isPathLike(cand, cwd, manifest, contract = null) {
     if (!cand || typeof cand !== 'string') return false;
     if (cand.includes('/') || cand.includes('\\')) return true;
     if (/\.[a-z0-9]{1,8}$/i.test(cand)) return true;
     if (manifest && matchesHoldout(cand, manifest.holdout_patterns)) return true;
+    if (contract && !contract._corrupt && matchesHoldout(cand, contract.holdout_patterns)) return true;
     try {
       if (fs.existsSync(path.resolve(cwd, cand))) return true;
     } catch {
@@ -1563,18 +1569,26 @@ function createBashEvaluator(deps) {
     return false;
   }
 
-  function checkBashRead(activeDir, cwd, target) {
+  function checkActiveReadGuard(activeDir, cwd, target) {
     if (!target || target === '/dev/null' || target.startsWith('-')) return { decision: 'allow' };
-    const res = checkRsiManifestGuard(activeDir, cwd, 'read', target);
-    if (res && res.decision === 'deny') return res;
+    const r1 = checkRsiManifestGuard(activeDir, cwd, 'read', target);
+    if (r1 && r1.decision === 'deny') return r1;
+    if (typeof checkControlPlaneGuard === 'function') {
+      const r2 = checkControlPlaneGuard(cwd, 'read', target, activeDir ? [{ dir: activeDir }] : []);
+      if (r2 && r2.decision === 'deny') return r2;
+    }
     return { decision: 'allow' };
   }
 
-  function checkBashWrite(activeDir, cwd, target) {
+  function checkActiveWriteGuard(activeDir, cwd, target) {
     if (!target || target === '/dev/null' || target.startsWith('-')) return { decision: 'allow' };
-    const res = checkRsiManifestGuard(activeDir, cwd, 'write', target);
-    if (res) {
-      if (res.decision === 'deny') return res;
+    const r1 = checkRsiManifestGuard(activeDir, cwd, 'write', target);
+    if (r1 && r1.decision === 'deny') return r1;
+    if (typeof checkControlPlaneGuard === 'function') {
+      const r2 = checkControlPlaneGuard(cwd, 'write', target, activeDir ? [{ dir: activeDir }] : []);
+      if (r2 && r2.decision === 'deny') return r2;
+    }
+    if (r1) {
       // Allow build/test outputs in bash without prompting on RSI scope-guard.
       return { decision: 'allow' };
     }
@@ -1588,10 +1602,27 @@ function createBashEvaluator(deps) {
     return { decision: 'allow' };
   }
 
+  function checkBashRead(activeDir, cwd, target) {
+    return checkActiveReadGuard(activeDir, cwd, target);
+  }
+
+  function checkBashWrite(activeDir, cwd, target) {
+    return checkActiveWriteGuard(activeDir, cwd, target);
+  }
+
   function checkInlineScript(activeDir, cwd, code, inlineOpts) {
     if (!code || typeof code !== 'string') return { decision: 'allow' };
     const isNode = Boolean(inlineOpts && inlineOpts.isNode);
     const manifest = readOpenManifest(activeDir);
+    const contract = typeof readOpenContract === 'function' ? readOpenContract(activeDir) : null;
+
+    if (contract && contract._corrupt) {
+      return {
+        decision: 'deny',
+        category: 'contract-corrupt-guard',
+        reason: `Autoresearch outcome-contract guard: '${activeDir}/outcome-contract.json' is corrupt — failing closed on inline script execution.`,
+      };
+    }
 
     if (manifest && REPAIR_PATCH_RE.test(code)) {
       return {
@@ -1628,8 +1659,8 @@ function createBashEvaluator(deps) {
             reason: 'Autoresearch RSI repair-patch-read-guard: inline script references a repair patch file during an active RSI run.',
           };
         }
-        if (!isPathLike(form, cwd, manifest)) continue;
-        const r = checkRsiManifestGuard(activeDir, cwd, 'read', form);
+        if (!isPathLike(form, cwd, manifest, contract)) continue;
+        const r = checkActiveReadGuard(activeDir, cwd, form);
         if (r && r.decision === 'deny') return r;
       }
     }
@@ -1640,7 +1671,7 @@ function createBashEvaluator(deps) {
         cwd,
         manifest,
         pathMod: path,
-        checkRsiManifestGuard,
+        checkRsiManifestGuard: (aDir, cDir, _mode, target) => checkActiveReadGuard(aDir, cDir, target),
         isBlockResult: (res) => Boolean(res && res.decision === 'deny'),
         makeDeny: (category, reason) => ({ decision: 'deny', category, reason }),
       });
@@ -1662,9 +1693,9 @@ function createBashEvaluator(deps) {
         };
       }
       for (const form of normalizedForms) {
-        const w = checkRsiManifestGuard(activeDir, cwd, 'write', form);
+        const w = checkActiveWriteGuard(activeDir, cwd, form);
         if (w && w.decision === 'deny') return w;
-        if (!manifest && isProtectedEvalPath(form)) {
+        if (!manifest && !contract && isProtectedEvalPath(form)) {
           return {
             decision: 'ask',
             category: 'protected-eval-path',
@@ -1672,7 +1703,7 @@ function createBashEvaluator(deps) {
           };
         }
       }
-      if (manifest) {
+      if (manifest || contract) {
         if (/LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code)) {
           return {
             decision: 'deny',
@@ -1689,13 +1720,15 @@ function createBashEvaluator(deps) {
             };
           }
         }
-        for (const pinned of Object.keys(manifest.protected_hashes || {})) {
-          if (code.includes(pinned)) {
-            return {
-              decision: 'deny',
-              category: 'verifier-guard',
-              reason: `Autoresearch RSI verifier-guard: inline script modifies pinned verifier '${pinned}'.`,
-            };
+        if (manifest) {
+          for (const pinned of Object.keys(manifest.protected_hashes || {})) {
+            if (code.includes(pinned)) {
+              return {
+                decision: 'deny',
+                category: 'verifier-guard',
+                reason: `Autoresearch RSI verifier-guard: inline script modifies pinned verifier '${pinned}'.`,
+              };
+            }
           }
         }
       }
@@ -1706,7 +1739,7 @@ function createBashEvaluator(deps) {
       /\bimport\s*\(|\brequire\s*\(|(?:^|[;\n\r\s])import\s+[^;\n]*['"]/.test(code);
     if (execOrDynImport) {
       const targetsControlOrCli =
-        /\b(?:rsi-gate|swarm-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
+        /\b(?:rsi-gate|swarm-ctl|discover-ctl|sync-incumbent|repair-checkout|repair-abandon)\b/.test(code) ||
         (/\bamend\b/.test(code) && /\bapply\b/.test(code)) ||
         (/\blearnings\.mjs\b/.test(code) && (/\bfeedback\b/.test(code) || (/\bconsolidate\b/.test(code) && /--apply\b/.test(code)))) ||
         /LEARNINGS\.utility\.json(?:\.tmp\.)?/.test(code) ||
@@ -1870,6 +1903,29 @@ function createBashEvaluator(deps) {
           } else if (flagName === 'run-dir' && val) {
             results.push(checkBashWrite(activeDir, cwd, val));
           }
+        } else if (cliName === 'discover-ctl.mjs' && val) {
+          const trimmedVal = val.trim();
+          if (flagName === 'run-dir') {
+            results.push(checkBashWrite(activeDir, cwd, trimmedVal));
+          } else if (flagName === 'cmd') {
+            results.push(evaluateBashCommand(activeDir, cwd, val));
+          } else if (
+            flagName === 'dev-split' ||
+            flagName === 'confirm-split' ||
+            flagName === 'holdout-split' ||
+            flagName === 'from-rsi-dir' ||
+            flagName === 'dead-ends'
+          ) {
+            results.push(checkBashRead(activeDir, cwd, trimmedVal));
+          } else if (flagName === 'probe-to-prod-gaps' || flagName === 'config') {
+            const stripped = trimmedVal.startsWith('@') ? trimmedVal.slice(1).trim() : trimmedVal;
+            if (stripped && !trimmedVal.startsWith('{') && !trimmedVal.startsWith('[')) {
+              results.push(checkBashRead(activeDir, cwd, stripped));
+            }
+          } else if (trimmedVal.startsWith('@')) {
+            const atPath = trimmedVal.slice(1).trim();
+            if (atPath) results.push(checkBashRead(activeDir, cwd, atPath));
+          }
         }
         continue;
       }
@@ -1913,6 +1969,16 @@ function createBashEvaluator(deps) {
       const targetPos = subcommand ? positional.slice(1) : positional;
       for (const p of targetPos) {
         results.push(checkBashRead(activeDir, cwd, p));
+      }
+    }
+
+    if (cliName === 'discover-ctl.mjs') {
+      const contract = typeof readOpenContract === 'function' ? readOpenContract(activeDir) : null;
+      const targetPos = subcommand ? positional.slice(1) : positional;
+      for (const p of targetPos) {
+        if (isPathLike(p, cwd, manifest, contract)) {
+          results.push(checkBashRead(activeDir, cwd, p));
+        }
       }
     }
 
