@@ -1084,6 +1084,10 @@ if (runDirSlug && learningsReferencedRun === false) {
 }
 let unclosedContract = false;
 let discoverControlPlaneBypassed = false;
+let discoverStaticFullDevEcho = false;
+let discoverPostHocReplaySuspect = false;
+let discoverBlockedHandoffBypassed = false;
+let discoverAuditEvidenceEmpty = false;
 let preRunDirtyTrackedCount = null;
 let runAddedDirtyTrackedCount = null;
 if (runDirRaw) {
@@ -1116,15 +1120,34 @@ if (runDirRaw) {
           }
         }
         if (String(d.status || '').toLowerCase() === 'closed' || d.closed_at) {
-          let ledgerRows = 0;
-          const lp = path.join(runDirAbs, 'probe-ledger.tsv');
-          if (fs.existsSync(lp)) {
-            const lines = fs.readFileSync(lp, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
-            ledgerRows = Math.max(0, lines.length - 1);
+          if (d.mode === 'audit') {
+            if (d.audit_evidence_empty === true || ((d.audit_checks || []).length === 0 && (d.verified_facts || []).length === 0 && d.close_reason !== 'ABORTED')) {
+              discoverAuditEvidenceEmpty = true;
+              warnings.push(`discover_audit_evidence_empty: '${runDirSlug || runDirRaw}' audit closed without audit_checks or verified_facts`);
+            }
+          } else {
+            let ledgerRows = 0;
+            const lp = path.join(runDirAbs, 'probe-ledger.tsv');
+            if (fs.existsSync(lp)) {
+              const lines = fs.readFileSync(lp, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
+              ledgerRows = Math.max(0, lines.length - 1);
+            }
+            if (d.control_plane_bypassed === true || (Number(d.probes_completed || 0) === 0 && ledgerRows >= 2)) {
+              discoverControlPlaneBypassed = true;
+              warnings.push(`discover_control_plane_bypassed: '${runDirSlug || runDirRaw}' recorded probes outside discover-ctl.mjs (probes_completed=0) — OE/QD multi-wave selection did not execute`);
+            }
           }
-          if (d.control_plane_bypassed === true || (Number(d.probes_completed || 0) === 0 && ledgerRows >= 2)) {
-            discoverControlPlaneBypassed = true;
-            warnings.push(`discover_control_plane_bypassed: '${runDirSlug || runDirRaw}' recorded probes outside discover-ctl.mjs (probes_completed=0) — OE/QD multi-wave selection did not execute`);
+          if (d.static_full_dev_echo === true) {
+            discoverStaticFullDevEcho = true;
+            warnings.push(`discover_static_full_dev_echo: '${runDirSlug || runDirRaw}' full_dev probe(s) echoed micro_screen verbatim`);
+          }
+          if (d.post_hoc_replay_suspect === true) {
+            discoverPostHocReplaySuspect = true;
+            warnings.push(`discover_post_hoc_replay_suspect: '${runDirSlug || runDirRaw}' echoed micro_screen in <2s with >=3 zero-surprise predictions — inspect for post-hoc JSON replay`);
+          }
+          if (d.last_handoff_check && (d.last_handoff_check.verdict === 'BLOCKED' || d.last_handoff_check.verdict === 'LIVE_PARITY_BLOCKED') && d.close_reason === 'COMPLETE') {
+            discoverBlockedHandoffBypassed = true;
+            warnings.push(`discover_blocked_handoff_bypassed: '${runDirSlug || runDirRaw}' closed as COMPLETE despite last handoff-check verdict ${d.last_handoff_check.verdict}`);
           }
         }
       }
@@ -1144,6 +1167,10 @@ const out = {
   ...(runDirSlug ? { run_dir_slug: runDirSlug, learnings_referenced_run: learningsReferencedRun } : {}),
   ...(unclosedContract ? { unclosed_outcome_contract: true } : {}),
   ...(discoverControlPlaneBypassed ? { discover_control_plane_bypassed: true } : {}),
+  ...(discoverStaticFullDevEcho ? { discover_static_full_dev_echo: true } : {}),
+  ...(discoverPostHocReplaySuspect ? { discover_post_hoc_replay_suspect: true } : {}),
+  ...(discoverBlockedHandoffBypassed ? { discover_blocked_handoff_bypassed: true } : {}),
+  ...(discoverAuditEvidenceEmpty ? { discover_audit_evidence_empty: true } : {}),
   degraded_holdouts: degradedHoldouts,
   warnings,
 };

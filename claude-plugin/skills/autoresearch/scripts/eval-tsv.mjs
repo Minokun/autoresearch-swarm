@@ -1036,20 +1036,26 @@ function inspectRunDir(candidate) {
   } else if (type === 'discover') {
     const parts = [];
     if (disc) {
-      const doneProbes = Number.isFinite(Number(disc.probes_completed))
-        ? Number(disc.probes_completed)
-        : Array.isArray(disc.verified_facts)
-          ? disc.verified_facts.length
-          : null;
-      const totalProbes = Number.isFinite(Number(disc.probes_total))
-        ? Number(disc.probes_total)
-        : doneProbes !== null && Array.isArray(disc.open_hypotheses)
-          ? doneProbes + disc.open_hypotheses.length
-          : null;
-      if (doneProbes !== null && totalProbes !== null && totalProbes > 0) {
-        parts.push(`${doneProbes}/${totalProbes} probes`);
-      } else if (doneProbes !== null) {
-        parts.push(`${doneProbes} facts`);
+      if (disc.mode === 'audit') {
+        const chkCnt = Array.isArray(disc.audit_checks) ? disc.audit_checks.length : 0;
+        const factCnt = Array.isArray(disc.verified_facts) ? disc.verified_facts.length : 0;
+        parts.push(`audit: ${chkCnt} checks, ${factCnt} facts`);
+      } else {
+        const doneProbes = Number.isFinite(Number(disc.probes_completed))
+          ? Number(disc.probes_completed)
+          : Array.isArray(disc.verified_facts)
+            ? disc.verified_facts.length
+            : null;
+        const totalProbes = Number.isFinite(Number(disc.probes_total))
+          ? Number(disc.probes_total)
+          : doneProbes !== null && Array.isArray(disc.open_hypotheses)
+            ? doneProbes + disc.open_hypotheses.length
+            : null;
+        if (doneProbes !== null && totalProbes !== null && totalProbes > 0) {
+          parts.push(`${doneProbes}/${totalProbes} probes`);
+        } else if (doneProbes !== null) {
+          parts.push(`${doneProbes} facts`);
+        }
       }
     }
     if (stageInfo.summary) parts.push(stageInfo.summary);

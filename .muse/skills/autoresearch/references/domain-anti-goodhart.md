@@ -78,3 +78,9 @@ Before trusting incumbent repo baseline metrics or launching optimization, run a
    - *Enforcement*: Pair tight localization metrics (`IoU@0.75` or `matched_mIoU`) with an explicit oversize ceiling; never use a biased proxy alone.
    - *Slicer Check*: Measure `pred_area / gt_area` distribution (`oversize_rate`) and spot-check failure boxes for ground-truth noise.
    - *Guard-Metric*: `oversize_rate <= <threshold>; matched_miou >= <threshold>`
+
+6. **Cross-Runtime & Export Preprocessing Parity**
+   - *Trap*: Attributing PyTorch-vs-ONNX/TensorRT box-count or confidence drift to export operator/precision error when preprocessing differs (e.g., rectangular `rect=True` vs square `rect=False` letterbox, RGB/BGR order, or normalization).
+   - *Enforcement*: Lock identical input preprocessing across runtimes and inspect pre-NMS raw tensor diff before blaming operator/NMS precision.
+   - *Slicer Check*: Compare raw pre-NMS tensor max/mean abs diff on identical square-letterboxed inputs alongside post-NMS box-count match and `mean_iou`.
+   - *Guard-Metric*: `exact_count_match_pct == 100; mean_iou_parity >= 0.99; max_conf_diff <= 0.01`

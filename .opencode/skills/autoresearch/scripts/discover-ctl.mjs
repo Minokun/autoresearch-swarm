@@ -57,6 +57,7 @@ import { parseSplitItemHashes } from './rsi-lib/eval-audit.mjs';
 
 const STATE_FILE = 'discovery-state.json';
 const MAX_SAFE_JSON_BYTES = 4 * 1024 * 1024;
+const VALID_MODES = new Set(['search', 'audit']);
 const VALID_DEPTHS = new Set(['shallow', 'standard', 'deep']);
 const VALID_DIRECTIONS = new Set(['higher_is_better', 'lower_is_better']);
 const VALID_TIERS = new Set(['micro_screen', 'full_dev']);
@@ -71,6 +72,7 @@ const VALID_STAGES = new Set([
   'confirm_dev',
   'variance_repeat',
   'anomaly_diag',
+  'audit_check',
 ]);
 const VALID_CLOSE_REASONS = new Set([
   'COMPLETE',
@@ -1087,9 +1089,18 @@ function cmdInit(flags) {
 
   let holdoutPatterns = splitCsvOrList(flags['holdout-pattern']);
 
-  const metric = String(flags.metric || '').trim();
+  const mode = String(flags.mode || 'search').trim().toLowerCase();
+  if (!VALID_MODES.has(mode)) {
+    fail('invalid_mode', `--mode must be search|audit (got ${mode})`, 2, {}, pretty);
+  }
+  const isAudit = mode === 'audit';
+
+  const rawMetric = String(flags.metric || '').trim();
+  const metric = rawMetric || (isAudit ? 'audit_readiness' : '');
   if (!metric) fail('missing_metric', '--metric is required', 2, {}, pretty);
-  const direction = String(flags.direction || '').trim().toLowerCase();
+
+  const rawDirection = String(flags.direction || '').trim().toLowerCase();
+  const direction = rawDirection || (isAudit ? 'higher_is_better' : '');
   if (!VALID_DIRECTIONS.has(direction)) {
     fail('invalid_direction', '--direction must be higher_is_better|lower_is_better', 2, {}, pretty);
   }
@@ -1111,10 +1122,16 @@ function cmdInit(flags) {
   let depthSource;
   let depthReasons = [];
   if (!flags.depth || String(flags.depth).trim().toLowerCase() === 'auto') {
-    const picked = autoSelectDepth(repoRoot, runDirAbs, flags);
-    depth = picked.depth;
-    depthReasons = picked.reasons;
-    depthSource = 'auto';
+    if (isAudit) {
+      depth = 'shallow';
+      depthSource = 'audit_default';
+      depthReasons = ['audit_mode'];
+    } else {
+      const picked = autoSelectDepth(repoRoot, runDirAbs, flags);
+      depth = picked.depth;
+      depthReasons = picked.reasons;
+      depthSource = 'auto';
+    }
   } else {
     depth = String(flags.depth).trim().toLowerCase();
     if (!VALID_DEPTHS.has(depth)) fail('invalid_depth', `--depth must be auto|shallow|standard|deep (got ${depth})`, 2, {}, pretty);
@@ -1124,8 +1141,13 @@ function cmdInit(flags) {
   let mpes;
   let mpesSource;
   if (flags.mpes === undefined || String(flags.mpes).trim().toLowerCase() === 'auto') {
-    mpes = autoSelectMpes(domain, metric);
-    mpesSource = 'auto';
+    if (isAudit) {
+      mpes = null;
+      mpesSource = 'audit_none';
+    } else {
+      mpes = autoSelectMpes(domain, metric);
+      mpesSource = 'auto';
+    }
   } else {
     mpes = Number(flags.mpes);
     if (!Number.isFinite(mpes) || mpes <= 0) {
@@ -1159,7 +1181,9 @@ function cmdInit(flags) {
     }
   }
 
-  const preset = { ...DEPTH_PRESETS[depth] };
+  const preset = isAudit
+    ? { max_waves: 1, probes_total: 0, micro_cap: 0, full_cap: 0, archive_cap: 0, anomaly_cap: 0 }
+    : { ...DEPTH_PRESETS[depth] };
   for (const k of Object.keys(preset)) {
     if (cfgOverrides[k] !== undefined && Number.isFinite(Number(cfgOverrides[k]))) {
       preset[k] = Number(cfgOverrides[k]);
@@ -1345,6 +1369,7 @@ function cmdInit(flags) {
     const nowIso = new Date().toISOString();
     const state = {
       schema_version: '2.0',
+      mode,
       status: 'active',
       closed_at: null,
       close_reason: null,
@@ -1402,6 +1427,9 @@ function cmdInit(flags) {
       qd_archive: [],
       anomalies: [],
       meta_scratchpad: [],
+      audit_checks: [],
+      last_handoff_check: null,
+      integrity_warnings: [],
       budget_regime: 'BALANCED',
       wave_telemetry: [],
       created_at: nowIso,
@@ -1414,6 +1442,7 @@ function cmdInit(flags) {
         ok: true,
         state_path: statePathForRun(runDirAbs),
         run_dir: rd.rel,
+        mode,
         domain,
         depth,
         direction,
@@ -1484,10 +1513,23 @@ function cmdRecordState(flags) {
       updatedFields.push('oracle_audit');
     }
     if (flags.fact) {
-      const f = readSafeJsonFile(flags.fact, repoRoot, hp, false);
+      const rawFact = String(flags.fact).trim();
+      const f = (rawFact.startsWith('{') || rawFact.startsWith('[') || rawFact.startsWith('@'))
+        ? readSafeJsonFile(flags.fact, repoRoot, hp, false)
+        : rawFact;
       if (Array.isArray(f)) state.verified_facts.push(...f);
       else state.verified_facts.push(f);
       updatedFields.push('verified_facts');
+    }
+    if (flags.falsified) {
+      const rawFalsified = String(flags.falsified).trim();
+      const fe = (rawFalsified.startsWith('{') || rawFalsified.startsWith('[') || rawFalsified.startsWith('@'))
+        ? readSafeJsonFile(flags.falsified, repoRoot, hp, false)
+        : { summary: rawFalsified };
+      if (!Array.isArray(state.falsified_dead_ends)) state.falsified_dead_ends = [];
+      if (Array.isArray(fe)) state.falsified_dead_ends.push(...fe);
+      else state.falsified_dead_ends.push(fe);
+      updatedFields.push('falsified_dead_ends');
     }
     if (flags['oracle-headroom']) {
       state.oracle_headroom = readSafeJsonFile(flags['oracle-headroom'], repoRoot, hp, false);
@@ -1498,7 +1540,10 @@ function cmdRecordState(flags) {
       updatedFields.push('dumb_baseline');
     }
     if (flags['shell-break']) {
-      const sb = readSafeJsonFile(flags['shell-break'], repoRoot, hp, false);
+      const rawSb = String(flags['shell-break']).trim();
+      const sb = (rawSb.startsWith('{') || rawSb.startsWith('[') || rawSb.startsWith('@'))
+        ? readSafeJsonFile(flags['shell-break'], repoRoot, hp, false)
+        : rawSb;
       if (Array.isArray(sb)) state.shell_break_candidates.push(...sb);
       else state.shell_break_candidates.push(sb);
       updatedFields.push('shell_break_candidates');
@@ -1614,7 +1659,10 @@ function cmdRecordState(flags) {
       updatedFields.push('failure_manifold');
     }
     if (flags.scratchpad) {
-      const spRaw = readSafeJsonFile(flags.scratchpad, repoRoot, hp, false);
+      const rawSp = String(flags.scratchpad).trim();
+      const spRaw = (rawSp.startsWith('[') || rawSp.startsWith('{') || rawSp.startsWith('@'))
+        ? readSafeJsonFile(flags.scratchpad, repoRoot, hp, false)
+        : [rawSp];
       const bullets = Array.isArray(spRaw) ? spRaw.map((x) => String(x).trim()).filter(Boolean) : [String(spRaw).trim()].filter(Boolean);
       const t = state.thresholds;
       const merged = [...(state.meta_scratchpad || []), ...bullets].slice(-t.scratchpad_max_bullets);
@@ -1957,7 +2005,7 @@ function evaluateSatelliteBlend(prop, parsed) {
 }
 
 function evaluateMicroOrFullArm(state, runDirAbs, prop, stage, armParsed, meta) {
-  const { slug, cmdSha, nowIso, recSummary = '', recStdoutTail = '' } = meta;
+  const { slug, cmdSha, nowIso, recSummary = '', recStdoutTail = '', elapsedMs = 0 } = meta;
   const metricVal = Number(armParsed.metric);
   if (!Number.isFinite(metricVal)) {
     return { ok: false, reason: 'probe_missing_metric', error: `Arm "${prop.id}" lacks finite numeric "metric"` };
@@ -2034,6 +2082,7 @@ function evaluateMicroOrFullArm(state, runDirAbs, prop, stage, armParsed, meta) 
   const stageRec = {
     receipt_slug: slug,
     cmd_sha256: cmdSha,
+    elapsed_ms: Number(elapsedMs ?? 0),
     metric: metricVal,
     signed_gain: round4Plain(obsGain),
     base_slice_delta: baseSliceDelta !== null ? round4Plain(baseSliceDelta) : null,
@@ -2051,6 +2100,26 @@ function evaluateMicroOrFullArm(state, runDirAbs, prop, stage, armParsed, meta) 
     artifact_excerpt: artifactExcerpt,
     recorded_at: nowIso,
   };
+
+  let staticEchoOfMicro = false;
+  if (stage === 'full_dev' && prop.micro_screen) {
+    const ms = prop.micro_screen;
+    staticEchoOfMicro = Boolean(
+      ms &&
+      Math.abs(stageRec.metric - ms.metric) < 1e-12 &&
+      canonicalJson(stageRec.slice_gains || {}) === canonicalJson(ms.slice_gains || {}) &&
+      canonicalJson(stageRec.denominator || null) === canonicalJson(ms.denominator || null) &&
+      canonicalJson(stageRec.behavior_sig || null) === canonicalJson(ms.behavior_sig || null) &&
+      (stageRec.trigger_count ?? null) === (ms.trigger_count ?? null)
+    );
+    stageRec.static_echo_of_micro = staticEchoOfMicro;
+    if (staticEchoOfMicro) {
+      if (!Array.isArray(state.integrity_warnings)) state.integrity_warnings = [];
+      if (!state.integrity_warnings.includes('STATIC_FULL_DEV_ECHO')) {
+        state.integrity_warnings.push('STATIC_FULL_DEV_ECHO');
+      }
+    }
+  }
 
   let archiveOutcome = null;
   if (stage === 'micro_screen') {
@@ -2140,6 +2209,7 @@ function evaluateMicroOrFullArm(state, runDirAbs, prop, stage, armParsed, meta) 
     ...(satBlend ? { satellite_blend: satBlend } : {}),
     ...(pairedInfo ? { paired_se: pairedInfo } : {}),
     ...(archiveOutcome ? { archive: archiveOutcome } : {}),
+    ...(staticEchoOfMicro ? { static_echo_of_micro: true, warning: 'STATIC_FULL_DEV_ECHO' } : {}),
   };
 }
 
@@ -2200,7 +2270,23 @@ function cmdProbe(flags) {
       .filter((l) => l.stage === 'micro_screen' || l.stage === 'full_dev')
       .reduce((s, l) => s + (Array.isArray(l.batch_ids) ? l.batch_ids.length : 1), 0);
 
-    if (isBatch) {
+    if (state.mode === 'audit' && stage !== 'audit_check') {
+      return {
+        exitCode: 3,
+        payload: {
+          ok: false,
+          reason: 'audit_mode_stage_disallowed',
+          error: 'In --mode audit, use --stage audit_check (or init with --mode search for scalar OE/QD probes)',
+        },
+      };
+    }
+
+    if (stage === 'audit_check') {
+      if ((state.audit_checks || []).some((c) => c.id === id)) {
+        return { exitCode: 3, payload: { ok: false, reason: 'stage_already_ran', error: `audit_check "${id}" already ran` } };
+      }
+      propAxis = 'audit';
+    } else if (isBatch) {
       if (!state.baseline) return { exitCode: 3, payload: { ok: false, reason: 'baseline_not_locked', error: 'Lock state.baseline first' } };
       const axes = new Set();
       for (const bid of batchIds) {
@@ -2444,6 +2530,7 @@ function cmdProbe(flags) {
           slug: armSlug,
           cmdSha,
           nowIso,
+          elapsedMs: Number(rec?.elapsed_ms ?? 0),
           recSummary: String(armParsed.summary || ''),
           recStdoutTail: String(rec?.stdout_tail || ''),
         });
@@ -2465,6 +2552,41 @@ function cmdProbe(flags) {
           count: processed.length,
           results: processed,
           ...(missingIds.length > 0 ? { missing_ids: missingIds } : {}),
+        },
+      };
+    }
+
+    if (stage === 'audit_check') {
+      const t = state.thresholds;
+      const nowIso = new Date().toISOString();
+      const denominator = parsed.denominator && typeof parsed.denominator === 'object' ? parsed.denominator : null;
+      const summary = String(parsed.summary || parsed.notes || rec?.summary || rec?.stdout_tail || '').slice(0, t.artifact_max_bytes);
+      const elapsedMs = Number(rec?.elapsed_ms ?? 0);
+      const metrics = (parsed.metrics && typeof parsed.metrics === 'object' && !Array.isArray(parsed.metrics))
+        ? parsed.metrics
+        : null;
+      if (!Array.isArray(state.audit_checks)) state.audit_checks = [];
+      state.audit_checks.push({
+        id,
+        receipt_slug: slug,
+        cmd_sha256: cmdSha,
+        elapsed_ms: elapsedMs,
+        denominator,
+        summary,
+        metrics,
+        recorded_at: nowIso,
+      });
+      persistState(runDirAbs, state);
+      return {
+        exitCode: 0,
+        payload: {
+          ok: true,
+          stage: 'audit_check',
+          check_id: id,
+          receipt_slug: slug,
+          elapsed_ms: elapsedMs,
+          denominator,
+          summary,
         },
       };
     }
@@ -2750,6 +2872,7 @@ function cmdProbe(flags) {
       slug,
       cmdSha,
       nowIso,
+      elapsedMs: Number(rec?.elapsed_ms ?? 0),
       recSummary: rec.summary,
       recStdoutTail: rec.stdout_tail,
     });
@@ -2914,28 +3037,64 @@ function closeRunInternal(runDirAbs, state, reason, distill) {
   reclaimStaleInflight(state);
   const nowIso = new Date().toISOString();
   const warnings = [];
-  let ledgerDataRows = 0;
-  const ledgerPath = path.join(runDirAbs, 'probe-ledger.tsv');
-  try {
-    if (fs.existsSync(ledgerPath)) {
-      const lines = fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
-      ledgerDataRows = Math.max(0, lines.length - 1);
+  const isAudit = state.mode === 'audit';
+  if (isAudit) {
+    if (reason !== 'ABORTED') {
+      if ((state.audit_checks || []).length === 0 && (state.verified_facts || []).length === 0) {
+        state.audit_evidence_empty = true;
+        warnings.push('AUDIT_EVIDENCE_EMPTY: audit run closed with 0 audit_checks and 0 verified_facts');
+      }
+      if (!state.oracle_audit) {
+        warnings.push('AUDIT_ORACLE_MISSING: audit run closed without oracle_audit');
+      }
+      if (reason === 'COMPLETE' && (state.probe_to_prod_gaps || []).length === 0) {
+        warnings.push('AUDIT_GAPS_MISSING: audit run closed as COMPLETE without probe_to_prod_gaps');
+      }
     }
-  } catch {
-    // ignore unreadable ledger
-  }
-  if (Number(state.probes_completed || 0) === 0 && (ledgerDataRows >= 2 || reason === 'COMPLETE' || reason === 'STOP_BELOW_MPES')) {
-    state.control_plane_bypassed = true;
-    warnings.push('CONTROL_PLANE_BYPASSED: discovery closed with probes_completed=0 despite completed run or external probe-ledger rows — OE/QD archive, surprise, and multi-wave selection did not execute');
-  } else if (
-    Number(state.max_waves || 1) >= 2 &&
-    Number(state.probes_completed || 0) > 0 &&
-    Number(state.current_wave || 1) === 1 &&
-    (!Array.isArray(state.wave_telemetry) || state.wave_telemetry.length === 0) &&
-    reason !== 'ABORTED' &&
-    reason !== 'SCOPE_EXHAUSTED'
-  ) {
-    warnings.push('SINGLE_WAVE_ONLY: select was never called to advance past Wave 1');
+  } else {
+    let ledgerDataRows = 0;
+    const ledgerPath = path.join(runDirAbs, 'probe-ledger.tsv');
+    try {
+      if (fs.existsSync(ledgerPath)) {
+        const lines = fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0);
+        ledgerDataRows = Math.max(0, lines.length - 1);
+      }
+    } catch {
+      // ignore unreadable ledger
+    }
+    if (Number(state.probes_completed || 0) === 0 && (ledgerDataRows >= 2 || reason === 'COMPLETE' || reason === 'STOP_BELOW_MPES')) {
+      state.control_plane_bypassed = true;
+      warnings.push('CONTROL_PLANE_BYPASSED: discovery closed with probes_completed=0 despite completed run or external probe-ledger rows — OE/QD archive, surprise, and multi-wave selection did not execute');
+    } else if (
+      Number(state.max_waves || 1) >= 2 &&
+      Number(state.probes_completed || 0) > 0 &&
+      Number(state.current_wave || 1) === 1 &&
+      (!Array.isArray(state.wave_telemetry) || state.wave_telemetry.length === 0) &&
+      reason !== 'ABORTED' &&
+      reason !== 'SCOPE_EXHAUSTED'
+    ) {
+      warnings.push('SINGLE_WAVE_ONLY: select was never called to advance past Wave 1');
+    }
+
+    const fullProps = (state.proposals || []).filter((p) => p.full_dev);
+    const echoProps = fullProps.filter((p) => p.full_dev.static_echo_of_micro === true);
+    if (fullProps.length > 0 && echoProps.length === fullProps.length) {
+      state.static_full_dev_echo = true;
+      warnings.push(`STATIC_FULL_DEV_ECHO: all ${fullProps.length} full_dev probe(s) returned bit-identical outputs to micro_screen — Wave 2 did not run expanded/higher-fidelity evaluation`);
+      const allFast = fullProps.every((p) => Number(p.full_dev.elapsed_ms ?? 999999) < 2000);
+      const zeroSurpriseCount = (state.proposals || []).filter((p) => {
+        if (p.status === 'ZERO_TRIGGER_DEAD_END') return false;
+        const sr = p.full_dev || p.micro_screen;
+        return Boolean(sr && sr.surprise && Number(sr.surprise.surprise_score ?? -1) === 0);
+      }).length;
+      if (fullProps.length >= 2 && allFast && zeroSurpriseCount >= 3) {
+        state.post_hoc_replay_suspect = true;
+        warnings.push('POST_HOC_REPLAY_SUSPECT: all full_dev probes echoed micro_screen in <2s with >=3 zero-surprise predictions — probes may have been run outside discover-ctl and replayed post-hoc');
+      }
+    }
+    if (reason === 'COMPLETE' && (state.verified_facts || []).length === 0 && (state.audit_checks || []).length === 0) {
+      warnings.push('VERIFIED_FACTS_EMPTY: discovery-state.json has 0 verified_facts — record key measured slices via record-state --fact for downstream handoff consumers');
+    }
   }
   state.inflight_probes = [];
   state.status = 'closed';
@@ -2965,9 +3124,15 @@ function closeRunInternal(runDirAbs, state, reason, distill) {
         type: champ.signed_gain >= state.mpes ? 'VALIDATED' : 'DECISION',
         summary: `discover(${state.domain}/${state.depth}) top niche "${champ.primary_niche}" via ${champ.id} (${champ.axis}/${champ.lane}): signed_gain=${champ.signed_gain}, niche_gain=${champ.primary_niche_gain}`,
       });
+    } else if (isAudit && ((state.verified_facts || []).length > 0 || (state.audit_checks || []).length > 0)) {
+      const sampleFacts = (state.verified_facts || []).slice(0, 2).map((f) => (typeof f === 'string' ? f : (f?.summary || JSON.stringify(f)))).join('; ');
+      learnings.push({
+        type: 'VALIDATED',
+        summary: `discover-audit(${state.domain}): ${(state.audit_checks || []).length} check(s), ${(state.verified_facts || []).length} fact(s)${sampleFacts ? ` — ${sampleFacts}` : ''}`.slice(0, 240),
+      });
     }
     if (state.falsified_dead_ends.length > 0) {
-      const topDead = state.falsified_dead_ends.slice(0, 3).map((d) => `${d.id}:${d.reason}`).join(', ');
+      const topDead = state.falsified_dead_ends.slice(0, 3).map((d) => (d?.id ? `${d.id}:${d.reason || 'FALSIFIED'}` : (d?.summary || String(d)))).join(', ');
       learnings.push({
         type: 'DEAD_END',
         summary: `discover falsified ${state.falsified_dead_ends.length} probe(s) (${topDead}) under ${state.budget_regime}`,
@@ -2978,6 +3143,11 @@ function closeRunInternal(runDirAbs, state, reason, distill) {
       playbook.push({
         category: 'PROBE',
         summary: `2D failure manifold slices: ${state.failure_manifold.map((s) => `${s.key}(n=${s.support})`).join(', ')}`,
+      });
+    } else if (isAudit && (state.audit_checks || []).length > 0) {
+      playbook.push({
+        category: 'PROBE',
+        summary: `audit checks: ${(state.audit_checks || []).slice(0, 4).map((c) => c.id).join(', ')}`,
       });
     }
     if (state.meta_scratchpad.length > 0) {
@@ -3000,6 +3170,9 @@ function closeRunInternal(runDirAbs, state, reason, distill) {
     scope_exhausted: state.scope_exhausted,
     contract_closed: contractClosed,
     ...(state.control_plane_bypassed ? { control_plane_bypassed: true } : {}),
+    ...(state.static_full_dev_echo ? { static_full_dev_echo: true } : {}),
+    ...(state.post_hoc_replay_suspect ? { post_hoc_replay_suspect: true } : {}),
+    ...(state.audit_evidence_empty ? { audit_evidence_empty: true } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(distillation ? { distillation } : {}),
   };
@@ -3016,19 +3189,21 @@ function cmdHandoffCheck(flags) {
   const trackId = String(flags['track-id'] || '').trim();
   const receiptId = String(flags['receipt-id'] || '').trim();
   if (!trackId) fail('missing_track_id', '--track-id is required', 2, {}, pretty);
-  if (!receiptId) fail('missing_receipt_id', '--receipt-id is required', 2, {}, pretty);
   const confirmReceiptId = flags['confirm-receipt-id'] ? String(flags['confirm-receipt-id']).trim() : null;
   const liveCoupled = flags['live-coupled'] !== undefined ? parseBoolStrict('live-coupled', flags['live-coupled']) : false;
 
   const res = withFileLock(stateLockPathForRun(runDirAbs), () => {
     const state = loadVerifiedState(runDirAbs);
+    const isAudit = state.mode === 'audit';
+    if (!isAudit && !receiptId) {
+      return { exitCode: 2, payload: { ok: false, reason: 'missing_receipt_id', error: '--receipt-id is required' } };
+    }
     const hp = state.holdout_patterns || [];
     const t = state.thresholds;
     const blockers = [];
     const blockerHints = [];
     const warnings = [];
 
-    if (!state.baseline) blockers.push('baseline_not_locked');
     if (!state.oracle_audit) blockers.push('oracle_audit_missing');
 
     // Live-Parity Hard Halt Gate (discover.md:78,82)
@@ -3053,139 +3228,161 @@ function cmdHandoffCheck(flags) {
       }
     }
 
-    // Locate receipt strictly inside proposals[].full_dev (receipt-bound, never self-reported)
-    const prop = state.proposals.find((p) => p.full_dev && p.full_dev.receipt_slug === receiptId);
-    if (!prop) {
-      return {
-        exitCode: 3,
-        payload: {
-          ok: false,
-          reason: 'receipt_not_found_or_not_full_dev',
-          error: `No promotable full_dev receipt matching "${receiptId}"`,
-        },
-      };
-    }
-    if (!prop.promotable) blockers.push('proposal_non_promotable');
-    const fd = prop.full_dev;
-    if (!fd.guard_passed) blockers.push('full_dev_guard_failed');
-
-    // Full denominator check
-    const denomTotal = Number(fd.denominator?.total ?? 0);
-    if (!Number.isFinite(denomTotal) || denomTotal <= 0) {
-      blockers.push('full_denominator_missing');
-    }
-
-    // Base-slice non-regression
-    if (fd.base_slice_delta !== null && fd.base_slice_delta < -t.base_slice_tol - 1e-12) {
-      blockers.push(`base_slice_regressed:${fd.base_slice_delta}`);
-    }
-
-    // DRQ must_not_regress_slices non-regression vs state.baseline
-    for (const mnr of state.must_not_regress_slices || []) {
-      const g = fd.slice_gains?.[mnr];
-      if (typeof g === 'number' && g < -t.base_slice_tol - 1e-12) {
-        blockers.push(`must_not_regress_slice_failed:${mnr}=${g}`);
-      }
-    }
-
-    const satEligible = Boolean(fd.satellite_eligible);
-
-    // Dumb baseline beat check (if dumb_baseline has numeric metric; skip for guard-passing Shape C satellites evaluated on blend Sharpe/Calmar/DD)
-    if (
-      state.dumb_baseline &&
-      Number.isFinite(Number(state.dumb_baseline.metric)) &&
-      !(satEligible && fd.guard_passed)
-    ) {
-      const dumbMetric = Number(state.dumb_baseline.metric);
-      if (!isStrictlyBetterMetric(fd.metric, dumbMetric, state.direction)) {
-        blockers.push(`failed_dumb_baseline:${fd.metric}_vs_${dumbMetric}`);
-      }
-    }
-
-    // Effective multiplicity M_eff (applies in shallow/standard/deep whenever M_eff >= 2)
-    const nFull = Number(state.full_used || 0);
-    const nMicro = Number(state.micro_used || 0);
-    const mEff = nFull + Math.ceil(t.micro_eff_weight * nMicro);
-
-    let belowMpes = fd.signed_gain < state.mpes - 1e-12;
+    let prop = null;
+    let belowMpes = false;
     let gatePath = 'SINGLE_PROBE_RAW_MPES';
     let requiredBar = state.mpes;
+    let signedGain = null;
+    let mEff = 0;
+    let satEligible = false;
     let singleDevUnconfirmedScalar = false;
 
-    if (mEff >= 2) {
-      // Try Path A first (strict conjunction + confirm_baseline anchored)
-      const cd = prop.confirm_dev;
-      const confirmMatches = Boolean(cd && (!confirmReceiptId || cd.receipt_slug === confirmReceiptId));
-      if (confirmReceiptId && (!cd || cd.receipt_slug !== confirmReceiptId)) {
-        blockers.push('confirm_receipt_not_found');
+    if (isAudit) {
+      gatePath = 'AUDIT_EVIDENCE_GATE';
+      requiredBar = null;
+      if ((state.audit_checks || []).length === 0 && (state.verified_facts || []).length === 0) {
+        blockers.push('audit_evidence_missing');
+        blockerHints.push('Run at least one "probe --stage audit_check" or record measured "record-state --fact" entries before handoff.');
       }
-      if (confirmMatches && cd.confirm_split_verified === true) {
-        gatePath = 'PATH_A_CONFIRM_DEV';
-        requiredBar = state.mpes;
-        if (!cd.guard_passed) blockers.push('confirm_dev_guard_failed');
-        const cDenom = Number(cd.denominator?.total ?? 0);
-        if (!Number.isFinite(cDenom) || cDenom <= 0) blockers.push('confirm_denominator_missing');
-        if (cd.base_slice_delta !== null && cd.base_slice_delta < -t.base_slice_tol - 1e-12) {
-          blockers.push(`confirm_base_slice_regressed:${cd.base_slice_delta}`);
+    } else {
+      if (!state.baseline) blockers.push('baseline_not_locked');
+
+      // Locate receipt strictly inside proposals[].full_dev (receipt-bound, never self-reported)
+      prop = state.proposals.find((p) => p.full_dev && p.full_dev.receipt_slug === receiptId);
+      if (!prop) {
+        return {
+          exitCode: 3,
+          payload: {
+            ok: false,
+            reason: 'receipt_not_found_or_not_full_dev',
+            error: `No promotable full_dev receipt matching "${receiptId}"`,
+          },
+        };
+      }
+      if (!prop.promotable) blockers.push('proposal_non_promotable');
+      const fd = prop.full_dev;
+      signedGain = fd.signed_gain;
+      if (!fd.guard_passed) blockers.push('full_dev_guard_failed');
+      if (fd.static_echo_of_micro === true) {
+        warnings.push('STATIC_FULL_DEV_ECHO: full_dev receipt is bit-identical to micro_screen (same metric, slice_gains, denominator, and behavior_sig) — verify full_dev expanded evaluation fidelity rather than replaying cached micro_screen JSON');
+      }
+
+      // Full denominator check
+      const denomTotal = Number(fd.denominator?.total ?? 0);
+      if (!Number.isFinite(denomTotal) || denomTotal <= 0) {
+        blockers.push('full_denominator_missing');
+        blockerHints.push('Probe receipt must emit top-level "denominator": {"total": <positive_int>} (e.g. {"total": 244}) so full-denominator accounting is auditable.');
+      }
+
+      // Base-slice non-regression
+      if (fd.base_slice_delta !== null && fd.base_slice_delta < -t.base_slice_tol - 1e-12) {
+        blockers.push(`base_slice_regressed:${fd.base_slice_delta}`);
+      }
+
+      // DRQ must_not_regress_slices non-regression vs state.baseline
+      for (const mnr of state.must_not_regress_slices || []) {
+        const g = fd.slice_gains?.[mnr];
+        if (typeof g === 'number' && g < -t.base_slice_tol - 1e-12) {
+          blockers.push(`must_not_regress_slice_failed:${mnr}=${g}`);
         }
-        for (const mnr of state.must_not_regress_slices || []) {
-          const g = cd.slice_gains?.[mnr];
-          if (typeof g === 'number' && g < -t.base_slice_tol - 1e-12) {
-            blockers.push(`confirm_must_not_regress_failed:${mnr}=${g}`);
+      }
+
+      satEligible = Boolean(fd.satellite_eligible);
+
+      // Dumb baseline beat check (if dumb_baseline has numeric metric; skip for guard-passing Shape C satellites evaluated on blend Sharpe/Calmar/DD)
+      if (
+        state.dumb_baseline &&
+        Number.isFinite(Number(state.dumb_baseline.metric)) &&
+        !(satEligible && fd.guard_passed)
+      ) {
+        const dumbMetric = Number(state.dumb_baseline.metric);
+        if (!isStrictlyBetterMetric(fd.metric, dumbMetric, state.direction)) {
+          blockers.push(`failed_dumb_baseline:${fd.metric}_vs_${dumbMetric}`);
+        }
+      }
+
+      // Effective multiplicity M_eff (applies in shallow/standard/deep whenever M_eff >= 2)
+      const nFull = Number(state.full_used || 0);
+      const nMicro = Number(state.micro_used || 0);
+      mEff = nFull + Math.ceil(t.micro_eff_weight * nMicro);
+
+      belowMpes = fd.signed_gain < state.mpes - 1e-12;
+
+      if (mEff >= 2) {
+        // Try Path A first (strict conjunction + confirm_baseline anchored)
+        const cd = prop.confirm_dev;
+        const confirmMatches = Boolean(cd && (!confirmReceiptId || cd.receipt_slug === confirmReceiptId));
+        if (confirmReceiptId && (!cd || cd.receipt_slug !== confirmReceiptId)) {
+          blockers.push('confirm_receipt_not_found');
+        }
+        if (confirmMatches && cd.confirm_split_verified === true) {
+          gatePath = 'PATH_A_CONFIRM_DEV';
+          requiredBar = state.mpes;
+          if (!cd.guard_passed) blockers.push('confirm_dev_guard_failed');
+          const cDenom = Number(cd.denominator?.total ?? 0);
+          if (!Number.isFinite(cDenom) || cDenom <= 0) blockers.push('confirm_denominator_missing');
+          if (cd.base_slice_delta !== null && cd.base_slice_delta < -t.base_slice_tol - 1e-12) {
+            blockers.push(`confirm_base_slice_regressed:${cd.base_slice_delta}`);
           }
-        }
-        if (cd.signed_gain < state.mpes - 1e-12) {
-          if (satEligible && cd.satellite_eligible === true) {
-            belowMpes = false;
-            gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
-          } else {
-            belowMpes = true;
-            blockers.push(`confirm_below_mpes:${cd.signed_gain}<${state.mpes}`);
+          for (const mnr of state.must_not_regress_slices || []) {
+            const g = cd.slice_gains?.[mnr];
+            if (typeof g === 'number' && g < -t.base_slice_tol - 1e-12) {
+              blockers.push(`confirm_must_not_regress_failed:${mnr}=${g}`);
+            }
           }
-        }
-      } else {
-        if (cd && cd.confirm_split_verified !== true) {
-          warnings.push(`CONFIRM_SPLIT_UNVERIFIED:${cd.confirm_proof_reason || 'failed'}`);
-        }
-        // Try Path B1 (paired item/fold SE_paired, unit-consistent, n >= 10)
-        const paired = fd.paired_se;
-        const seRep = Number(prop.se_rep || 0);
-        if (paired && paired.ok === true && !cd) {
-          gatePath = 'PATH_B1_PAIRED_SE';
-          const seTotal = Math.sqrt((paired.se_paired ** 2) + (seRep ** 2));
-          const multBar = seTotal * Math.sqrt(2 * Math.log(Math.max(2, mEff)));
-          requiredBar = round4Plain(Math.max(state.mpes, multBar));
-          if (satEligible && fd.guard_passed && blockers.length === 0) {
-            belowMpes = false;
-            gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
-          } else if (fd.signed_gain < requiredBar - 1e-12) {
-            belowMpes = true;
-            blockers.push(`path_b1_multiplicity_failed:${fd.signed_gain}<${requiredBar}`);
+          if (cd.signed_gain < state.mpes - 1e-12) {
+            if (satEligible && cd.satellite_eligible === true) {
+              belowMpes = false;
+              gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
+            } else {
+              belowMpes = true;
+              blockers.push(`confirm_below_mpes:${cd.signed_gain}<${state.mpes}`);
+            }
           }
         } else {
-          // Path B2: Scalar / unpaired / unit-mismatched / unverified confirm fallback
-          // SE_rep NEVER substitutes for missing SE_paired
-          gatePath = 'PATH_B2_SCALAR_MULTIPLICITY';
-          const scalarFloor = state.mpes * (1 + t.scalar_mult_c * Math.log(Math.max(2, mEff)));
-          const repBar = seRep * Math.sqrt(2 * Math.log(Math.max(2, mEff)));
-          requiredBar = round4Plain(Math.max(scalarFloor, repBar));
-          singleDevUnconfirmedScalar = true;
-          warnings.push('SINGLE_DEV_UNCONFIRMED_SCALAR');
-          if (paired && paired.ok === false && paired.reason) {
-            warnings.push(`path_b1_fallback:${paired.reason}`);
+          if (cd && cd.confirm_split_verified !== true) {
+            warnings.push(`CONFIRM_SPLIT_UNVERIFIED:${cd.confirm_proof_reason || 'failed'}`);
           }
-          if (satEligible && fd.guard_passed && blockers.length === 0) {
-            belowMpes = false;
-            gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
-          } else if (fd.signed_gain < requiredBar - 1e-12) {
-            belowMpes = true;
-            blockers.push(`path_b2_scalar_floor_failed:${fd.signed_gain}<${requiredBar}`);
+          // Try Path B1 (paired item/fold SE_paired, unit-consistent, n >= 10)
+          const paired = fd.paired_se;
+          const seRep = Number(prop.se_rep || 0);
+          if (paired && paired.ok === true && !cd) {
+            gatePath = 'PATH_B1_PAIRED_SE';
+            const seTotal = Math.sqrt((paired.se_paired ** 2) + (seRep ** 2));
+            const multBar = seTotal * Math.sqrt(2 * Math.log(Math.max(2, mEff)));
+            requiredBar = round4Plain(Math.max(state.mpes, multBar));
+            if (satEligible && fd.guard_passed && blockers.length === 0) {
+              belowMpes = false;
+              gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
+            } else if (fd.signed_gain < requiredBar - 1e-12) {
+              belowMpes = true;
+              blockers.push(`path_b1_multiplicity_failed:${fd.signed_gain}<${requiredBar}`);
+            }
+          } else {
+            // Path B2: Scalar / unpaired / unit-mismatched / unverified confirm fallback
+            // SE_rep NEVER substitutes for missing SE_paired
+            gatePath = 'PATH_B2_SCALAR_MULTIPLICITY';
+            const scalarFloor = state.mpes * (1 + t.scalar_mult_c * Math.log(Math.max(2, mEff)));
+            const repBar = seRep * Math.sqrt(2 * Math.log(Math.max(2, mEff)));
+            requiredBar = round4Plain(Math.max(scalarFloor, repBar));
+            singleDevUnconfirmedScalar = true;
+            warnings.push('SINGLE_DEV_UNCONFIRMED_SCALAR');
+            if (paired && paired.ok === false && paired.reason) {
+              warnings.push(`path_b1_fallback:${paired.reason}`);
+            }
+            if (satEligible && fd.guard_passed && blockers.length === 0) {
+              belowMpes = false;
+              gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
+            } else if (fd.signed_gain < requiredBar - 1e-12) {
+              belowMpes = true;
+              blockers.push(`path_b2_scalar_floor_failed:${fd.signed_gain}<${requiredBar}`);
+            }
           }
         }
+      } else if (satEligible && belowMpes && fd.guard_passed && blockers.length === 0) {
+        belowMpes = false;
+        gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
       }
-    } else if (satEligible && belowMpes && fd.guard_passed && blockers.length === 0) {
-      belowMpes = false;
-      gatePath = `${gatePath}+SATELLITE_SHAPE_C`;
     }
 
     let verdict = 'PASS';
@@ -3205,12 +3402,31 @@ function cmdHandoffCheck(flags) {
       recommendation = 'FIX_BLOCKERS_BEFORE_HANDOFF';
     }
 
+    state.last_handoff_check = {
+      track_id: trackId,
+      receipt_id: receiptId || null,
+      verdict,
+      handoff_status: handoffStatus,
+      gate_path: gatePath,
+      blockers: [...blockers],
+      warnings: [...warnings],
+      checked_at: new Date().toISOString(),
+    };
+
     let closeResult = null;
+    let closeSkippedDueToBlockers = false;
     if (flags.close) {
-      const closeReason = liveParityBlocked
-        ? 'LIVE_PARITY_BLOCKED'
-        : (belowMpes ? 'STOP_BELOW_MPES' : (blockers.length === 0 ? 'COMPLETE' : 'ABORTED'));
-      closeResult = closeRunInternal(runDirAbs, state, closeReason, Boolean(flags.distill));
+      if (verdict === 'BLOCKED') {
+        closeSkippedDueToBlockers = true;
+        persistState(runDirAbs, state);
+      } else {
+        const closeReason = liveParityBlocked
+          ? 'LIVE_PARITY_BLOCKED'
+          : (belowMpes ? 'STOP_BELOW_MPES' : 'COMPLETE');
+        closeResult = closeRunInternal(runDirAbs, state, closeReason, Boolean(flags.distill));
+      }
+    } else {
+      persistState(runDirAbs, state);
     }
 
     const passed = verdict === 'PASS';
@@ -3219,14 +3435,14 @@ function cmdHandoffCheck(flags) {
       payload: {
         ok: passed,
         track_id: trackId,
-        proposal_id: prop.id,
-        receipt_id: receiptId,
+        proposal_id: prop ? prop.id : null,
+        receipt_id: receiptId || null,
         verdict,
         handoff_status: handoffStatus,
         recommendation,
         gate_path: gatePath,
         m_eff: mEff,
-        signed_gain: fd.signed_gain,
+        signed_gain: signedGain,
         required_bar: requiredBar,
         below_mpes: belowMpes,
         satellite_eligible: satEligible,
@@ -3236,6 +3452,7 @@ function cmdHandoffCheck(flags) {
         blocker_hints: blockerHints,
         warnings,
         probe_to_prod_gaps: gaps,
+        ...(closeSkippedDueToBlockers ? { close_skipped_due_to_blockers: true } : {}),
         ...(closeResult ? { close: closeResult } : {}),
       },
     };
@@ -3259,6 +3476,54 @@ function cmdClose(flags) {
 
   const res = withFileLock(stateLockPathForRun(runDirAbs), () => {
     const state = loadVerifiedState(runDirAbs);
+    if (String(state.status || '').toLowerCase() === 'closed' || state.closed_at) {
+      if (state.close_reason === reason) {
+        return {
+          exitCode: 0,
+          payload: {
+            ok: true,
+            already_closed: true,
+            status: 'closed',
+            close_reason: reason,
+            closed_at: state.closed_at,
+          },
+        };
+      }
+      return {
+        exitCode: 3,
+        payload: {
+          ok: false,
+          reason: 'run_already_closed',
+          error: `Run is already closed with reason "${state.close_reason}"; cannot overwrite to "${reason}"`,
+          current_close_reason: state.close_reason,
+        },
+      };
+    }
+    if (reason === 'COMPLETE' && state.last_handoff_check) {
+      if (state.last_handoff_check.verdict === 'BLOCKED') {
+        return {
+          exitCode: 3,
+          payload: {
+            ok: false,
+            reason: 'handoff_check_blocked',
+            error: 'Cannot close as COMPLETE while last handoff-check verdict is BLOCKED',
+            blockers: state.last_handoff_check.blockers || [],
+            hint: 'Fix the blockers and re-run handoff-check until PASS, or close explicitly with --reason ABORTED|SCOPE_EXHAUSTED|STOP_BELOW_MPES',
+          },
+        };
+      }
+      if (state.last_handoff_check.verdict === 'LIVE_PARITY_BLOCKED') {
+        return {
+          exitCode: 3,
+          payload: {
+            ok: false,
+            reason: 'handoff_check_live_parity_blocked',
+            error: 'Cannot close as COMPLETE while last handoff-check verdict is LIVE_PARITY_BLOCKED',
+            hint: 'Close with --reason LIVE_PARITY_BLOCKED or resolve live parity and re-run handoff-check',
+          },
+        };
+      }
+    }
     const payload = closeRunInternal(runDirAbs, state, reason, Boolean(flags.distill));
     return { exitCode: 0, payload };
   }, { label: 'discover-state' });
@@ -3269,12 +3534,12 @@ function cmdClose(flags) {
 function usage() {
   console.log(
     'Usage: discover-ctl.mjs <init|record-state|propose|probe|select|handoff-check|close> [options]\n' +
-    '  init          --run-dir <d> [--domain auto|<dom>] [--depth auto|shallow|standard|deep] --metric <m> --direction <higher_is_better|lower_is_better> [--mpes auto|<f>] [...]\n' +
-    '  record-state  --run-dir <d> [--baseline-anchor ...] [--baseline-slices <json|@file>] [--oracle-audit ...] [--slice ...] [--scratchpad ...] [--scope-exhausted true|false]\n' +
+    '  init          --run-dir <d> [--mode search|audit] [--domain auto|<dom>] [--depth auto|shallow|standard|deep] [--metric <m> --direction <higher_is_better|lower_is_better>] [--mpes auto|<f>] [...]\n' +
+    '  record-state  --run-dir <d> [--baseline-anchor ...] [--baseline-slices <json|@file>] [--oracle-audit ...] [--fact ...] [--falsified <json|@file>] [--slice ...] [--scratchpad ...] [--scope-exhausted true|false]\n' +
     '  propose       --run-dir <d> (--batch <json|@file> | --id <H> --tier <micro_screen|full_dev> --axis <A|B|C|D|omega> --lane <cold_in_shell|hot_greenfield> --mechanism-sig <s> --target-slices <csv> --discriminates-fork <t> --hypothesis <t> --rationale <r> --pred-gain <f> --pred-slices <json> --prior-conf <f>)\n' +
-    '  probe         --run-dir <d> (--id <H|BASELINE|BASELINE_CONFIRM> | --batch-ids <csv>) --stage <baseline|confirm_baseline|micro_screen|full_dev|confirm_dev|variance_repeat|anomaly_diag> --cmd <c> [--timeout <s>]\n' +
+    '  probe         --run-dir <d> (--id <H|BASELINE|BASELINE_CONFIRM|CHECK_ID> | --batch-ids <csv>) --stage <baseline|confirm_baseline|micro_screen|full_dev|confirm_dev|variance_repeat|anomaly_diag|audit_check> --cmd <c> [--timeout <s>]\n' +
     '  select        --run-dir <d> [--k <n>]\n' +
-    '  handoff-check --run-dir <d> --track-id <T> --receipt-id <slug> [--confirm-receipt-id <slug>] [--probe-to-prod-gaps <json|@file|file>] [--live-coupled true|false] [--close]\n' +
+    '  handoff-check --run-dir <d> --track-id <T> [--receipt-id <slug>] [--confirm-receipt-id <slug>] [--probe-to-prod-gaps <json|@file|file>] [--live-coupled true|false] [--close]\n' +
     '  close         --run-dir <d> --reason <COMPLETE|SCOPE_EXHAUSTED|STOP_BELOW_MPES|LIVE_PARITY_BLOCKED|ABORTED> [--distill]'
   );
 }

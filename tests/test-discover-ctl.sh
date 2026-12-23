@@ -465,5 +465,170 @@ assert_ok "closeout-check distinguishes pre-existing dirty files from run-added 
 ' "$CC_PRE" "$CC_POST")"
 (cd "$CREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-dirty --reason ABORTED >/dev/null)
 
+# 21. --mode audit happy path (no synthetic metric, audit_check holdout firewall, plain-string record-state, AUDIT_EVIDENCE_GATE, closeout-check & eval-tsv)
+AREPO="$TMP_DIR/arepo"
+mkdir -p "$AREPO/src" "$AREPO/eval" "$AREPO/data"
+git -C "$AREPO" init -b main >/dev/null 2>&1
+git -C "$AREPO" config user.email "test@example.invalid"
+git -C "$AREPO" config user.name "Test"
+git -C "$AREPO" config commit.gpgsign false
+printf 'export const a = 1;\n' > "$AREPO/src/app.js"
+printf '{"secret":true}\n' > "$AREPO/data/oos_secret.json"
+git -C "$AREPO" add -A >/dev/null 2>&1
+git -C "$AREPO" commit -m "init audit" >/dev/null 2>&1
+cat > "$AREPO/eval/audit_check.mjs" <<'EOF'
+import fs from 'node:fs';
+fs.writeFileSync(process.env.AR_PROBE_RESULT_JSON, JSON.stringify({
+  summary: 'Checked 18 dev frames and 413 ignored clusters',
+  denominator: { total: 413 },
+  metrics: { ignored_pct: 80.7, recoverable_clusters: 19 },
+}));
+EOF
+
+AUD_INIT=$(cd "$AREPO" && node "$DISCOVER_CTL" init --run-dir autoresearch/discover-aud1 --mode audit --domain cv --holdout-pattern "data/oos_*.json")
+set +e
+AUD_DENY=$(cd "$AREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-aud1 --id CHK_BAD --stage audit_check --cmd "cat data/oos_secret.json" 2>&1)
+AUD_DENY_RC=$?
+AUD_DISALLOW=$(cd "$AREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-aud1 --id BASELINE --stage baseline --cmd "node eval/audit_check.mjs" 2>&1)
+AUD_DISALLOW_RC=$?
+set -e
+AUD_CHK=$(cd "$AREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-aud1 --id CHK_IGN --stage audit_check --cmd "node eval/audit_check.mjs")
+AUD_RS=$(cd "$AREPO" && node "$DISCOVER_CTL" record-state --run-dir autoresearch/discover-aud1 \
+  --oracle-audit '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}' \
+  --fact "NX W3 has 413/512 ignored clusters" \
+  --falsified "Inference-only SAHI crashed precision" \
+  --scratchpad "Audit mode avoids synthetic composite scores")
+AUD_HC=$(cd "$AREPO" && node "$DISCOVER_CTL" handoff-check --run-dir autoresearch/discover-aud1 --track-id T_AUDIT --probe-to-prod-gaps '[{"gap":"edge","impact":"high","guard_plan":"bench"}]' --close --distill)
+AUD_CC=$(bash "$ORCHESTRATE" closeout-check "$AREPO" --run-dir autoresearch/discover-aud1)
+AUD_ET=$(node "$EVAL_TSV" audit-runs "$AREPO/autoresearch" --format json)
+assert_ok "--mode audit happy path: non-scalar audit_check, holdout firewall, AUDIT_EVIDENCE_GATE, closeout-check clean, eval-tsv progress" "$(node -e '
+  const init=JSON.parse(process.argv[1]);
+  const chk=JSON.parse(process.argv[2]);
+  const rs=JSON.parse(process.argv[3]);
+  const hc=JSON.parse(process.argv[4]);
+  const cc=JSON.parse(process.argv[5]);
+  const et=JSON.parse(process.argv[6]);
+  const r=(et.runs||[]).find(x=>String(x.dir||x.run_dir||x.name||"").includes("discover-aud1"));
+  const ok = init.ok && init.mode==="audit" && init.probes_total===0 &&
+    Number(process.argv[7])===3 && /probe_cmd_denied/.test(process.argv[8]) &&
+    Number(process.argv[9])===3 && /audit_mode_stage_disallowed/.test(process.argv[10]) &&
+    chk.ok && chk.stage==="audit_check" && chk.denominator && chk.denominator.total===413 &&
+    rs.ok && rs.updated_fields.includes("verified_facts") && rs.updated_fields.includes("falsified_dead_ends") &&
+    hc.ok && hc.verdict==="PASS" && hc.gate_path==="AUDIT_EVIDENCE_GATE" && hc.close && hc.close.contract_closed &&
+    hc.close.distillation && hc.close.distillation.learnings_candidates.length>=1 &&
+    !cc.discover_control_plane_bypassed && !(cc.warnings||[]).some(w=>w.includes("discover_control_plane_bypassed")) &&
+    r && r.status==="closed" && String(r.progress||"").includes("audit: 1 checks, 1 facts");
+  console.log(ok ? 1 : 0);
+' "$AUD_INIT" "$AUD_CHK" "$AUD_RS" "$AUD_HC" "$AUD_CC" "$AUD_ET" "$AUD_DENY_RC" "$AUD_DENY" "$AUD_DISALLOW_RC" "$AUD_DISALLOW")"
+
+# 22. --mode audit empty-evidence blocker leaves run open on --close & blocks close --reason COMPLETE
+(cd "$AREPO" && node "$DISCOVER_CTL" init --run-dir autoresearch/discover-aud-empty --mode audit --domain cv >/dev/null)
+(cd "$AREPO" && node "$DISCOVER_CTL" record-state --run-dir autoresearch/discover-aud-empty --oracle-audit '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}' >/dev/null)
+set +e
+AE_HC=$(cd "$AREPO" && node "$DISCOVER_CTL" handoff-check --run-dir autoresearch/discover-aud-empty --track-id T_EMPTY --probe-to-prod-gaps '["none"]' --close 2>&1)
+AE_HC_RC=$?
+AE_CL_BAD=$(cd "$AREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-aud-empty --reason COMPLETE 2>&1)
+AE_CL_BAD_RC=$?
+set -e
+AE_ST=$(cat "$AREPO/autoresearch/discover-aud-empty/discovery-state.json")
+AE_CT=$(cat "$AREPO/autoresearch/discover-aud-empty/outcome-contract.json")
+AE_CL_OK=$(cd "$AREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-aud-empty --reason ABORTED)
+AE_CC=$(bash "$ORCHESTRATE" closeout-check "$AREPO" --run-dir autoresearch/discover-aud-empty)
+assert_ok "--mode audit empty-evidence BLOCKED leaves run/contract open and refuses close --reason COMPLETE" "$(node -e '
+  const hc=JSON.parse(process.argv[1]);
+  const bad=JSON.parse(process.argv[2]);
+  const st=JSON.parse(process.argv[3]);
+  const ct=JSON.parse(process.argv[4]);
+  const okCl=JSON.parse(process.argv[5]);
+  const cc=JSON.parse(process.argv[6]);
+  const ok = Number(process.argv[7])===3 && hc.verdict==="BLOCKED" && hc.blockers.includes("audit_evidence_missing") && hc.close_skipped_due_to_blockers===true &&
+    st.status==="active" && ct.status==="active" &&
+    Number(process.argv[8])===3 && bad.reason==="handoff_check_blocked" &&
+    okCl.ok && okCl.close_reason==="ABORTED" &&
+    !cc.discover_audit_evidence_empty && !cc.discover_blocked_handoff_bypassed;
+  console.log(ok ? 1 : 0);
+' "$AE_HC" "$AE_CL_BAD" "$AE_ST" "$AE_CT" "$AE_CL_OK" "$AE_CC" "$AE_HC_RC" "$AE_CL_BAD_RC")"
+
+# 23. search mode BLOCKED handoff-check (full_denominator_missing hint) + closed-state immutability
+cat > "$BREPO/eval/no_denom.mjs" <<'EOF'
+import fs from 'node:fs';
+fs.writeFileSync(process.env.AR_PROBE_RESULT_JSON, JSON.stringify({
+  metric: 40.0,
+  slice_metrics: { s1: 40.0 },
+  guard_passed: true,
+  trigger_count: 5,
+}));
+EOF
+(cd "$BREPO" && node "$DISCOVER_CTL" init --run-dir autoresearch/discover-blk --domain cv --depth standard --metric score --direction higher_is_better --mpes 2.0 >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" record-state --run-dir autoresearch/discover-blk --baseline-anchor '{"metric":30.0}' --baseline-slices '{"s1":30.0}' --oracle-audit '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}' >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" propose --run-dir autoresearch/discover-blk --id H_nd --tier full_dev --axis A --mechanism-sig nd_sig --target-slices s1 --discriminates-fork f --hypothesis h --rationale r --pred-gain 10.0 --pred-slices '{"s1":10.0}' --prior-conf 0.7 >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-blk --id H_nd --stage full_dev --cmd "node eval/no_denom.mjs" --timeout 60 >/dev/null)
+set +e
+BK_HC=$(cd "$BREPO" && node "$DISCOVER_CTL" handoff-check --run-dir autoresearch/discover-blk --track-id T_BLK --receipt-id H_nd__full_dev --probe-to-prod-gaps '["none"]' --close 2>&1)
+BK_HC_RC=$?
+BK_CL_BAD=$(cd "$BREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-blk --reason COMPLETE 2>&1)
+BK_CL_BAD_RC=$?
+set -e
+BK_ST=$(cat "$BREPO/autoresearch/discover-blk/discovery-state.json")
+BK_CL_AB=$(cd "$BREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-blk --reason ABORTED)
+set +e
+BK_CL_OV=$(cd "$BREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-blk --reason COMPLETE 2>&1)
+BK_CL_OV_RC=$?
+set -e
+BK_CL_IDEM=$(cd "$BREPO" && node "$DISCOVER_CTL" close --run-dir autoresearch/discover-blk --reason ABORTED)
+assert_ok "search BLOCKED keeps run open with denominator hint, blocks COMPLETE, and enforces closed-state immutability" "$(node -e '
+  const hc=JSON.parse(process.argv[1]);
+  const bad=JSON.parse(process.argv[2]);
+  const st=JSON.parse(process.argv[3]);
+  const ab=JSON.parse(process.argv[4]);
+  const ov=JSON.parse(process.argv[5]);
+  const idem=JSON.parse(process.argv[6]);
+  const ok = Number(process.argv[7])===3 && hc.verdict==="BLOCKED" && hc.blockers.includes("full_denominator_missing") &&
+    (hc.blocker_hints||[]).some(h=>h.includes("denominator")) && hc.close_skipped_due_to_blockers===true && st.status==="active" &&
+    Number(process.argv[8])===3 && bad.reason==="handoff_check_blocked" &&
+    ab.ok && ab.close_reason==="ABORTED" &&
+    Number(process.argv[9])===3 && ov.reason==="run_already_closed" && ov.current_close_reason==="ABORTED" &&
+    idem.ok && idem.already_closed===true && idem.close_reason==="ABORTED";
+  console.log(ok ? 1 : 0);
+' "$BK_HC" "$BK_CL_BAD" "$BK_ST" "$BK_CL_AB" "$BK_CL_OV" "$BK_CL_IDEM" "$BK_HC_RC" "$BK_CL_BAD_RC" "$BK_CL_OV_RC")"
+
+# 24. STATIC_FULL_DEV_ECHO, POST_HOC_REPLAY_SUSPECT & VERIFIED_FACTS_EMPTY warnings
+cat > "$BREPO/eval/echo_wave.mjs" <<'EOF'
+import fs from 'node:fs';
+fs.writeFileSync(process.env.AR_PROBE_RESULT_JSON, JSON.stringify({
+  results: [
+    { id: 'E1', metric: 35.0, slice_metrics: { s1: 35.0 }, denominator: { total: 50 }, guard_passed: true, trigger_count: 5 },
+    { id: 'E2', metric: 36.0, slice_metrics: { s1: 36.0 }, denominator: { total: 50 }, guard_passed: true, trigger_count: 5 },
+    { id: 'E3', metric: 37.0, slice_metrics: { s1: 37.0 }, denominator: { total: 50 }, guard_passed: true, trigger_count: 5 },
+  ],
+}));
+EOF
+(cd "$BREPO" && node "$DISCOVER_CTL" init --run-dir autoresearch/discover-echo --domain cv --depth standard --metric score --direction higher_is_better --mpes 2.0 >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" record-state --run-dir autoresearch/discover-echo --baseline-anchor '{"metric":30.0}' --baseline-slices '{"s1":30.0}' --oracle-audit '{"live_parity_status":"LIVE_PARITY_VERIFIED","live_parity_gaps":[]}' >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" propose --run-dir autoresearch/discover-echo --batch '[
+  {"id":"E1","tier":"micro_screen","axis":"A","lane":"cold_in_shell","mechanism_sig":"e1_sig","target_slices":["s1"],"discriminates_fork":"f1","hypothesis":"h1","rationale":"r1","pred_gain":5.0,"pred_slices":{"s1":5.0},"prior_conf":0.8},
+  {"id":"E2","tier":"micro_screen","axis":"B","lane":"cold_in_shell","mechanism_sig":"e2_sig","target_slices":["s1"],"discriminates_fork":"f2","hypothesis":"h2","rationale":"r2","pred_gain":6.0,"pred_slices":{"s1":6.0},"prior_conf":0.8},
+  {"id":"E3","tier":"micro_screen","axis":"omega","lane":"hot_greenfield","mechanism_sig":"e3_sig","target_slices":["s1"],"discriminates_fork":"f3","hypothesis":"h3","rationale":"r3","pred_gain":7.0,"pred_slices":{"s1":7.0},"prior_conf":0.8}
+]' >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-echo --batch-ids E1,E2,E3 --stage micro_screen --cmd "node eval/echo_wave.mjs" --timeout 60 >/dev/null)
+(cd "$BREPO" && node "$DISCOVER_CTL" select --run-dir autoresearch/discover-echo >/dev/null)
+EC_FULL=$(cd "$BREPO" && node "$DISCOVER_CTL" probe --run-dir autoresearch/discover-echo --batch-ids E1,E2,E3 --stage full_dev --cmd "node eval/echo_wave.mjs" --timeout 60)
+EC_HC=$(cd "$BREPO" && node "$DISCOVER_CTL" handoff-check --run-dir autoresearch/discover-echo --track-id T_ECHO --receipt-id E3__full_dev --probe-to-prod-gaps '["none"]' --close --distill)
+EC_CC=$(bash "$ORCHESTRATE" closeout-check "$BREPO" --run-dir autoresearch/discover-echo)
+assert_ok "echoed full_dev in <2s with 0 surprise emits STATIC_FULL_DEV_ECHO, POST_HOC_REPLAY_SUSPECT & VERIFIED_FACTS_EMPTY" "$(node -e '
+  const pf=JSON.parse(process.argv[1]);
+  const hc=JSON.parse(process.argv[2]);
+  const cc=JSON.parse(process.argv[3]);
+  const e3=(pf.results||[]).find(r=>r.proposal_id==="E3");
+  const clW=(hc.close && hc.close.warnings)||[];
+  const ok = e3 && e3.static_echo_of_micro===true && e3.warning==="STATIC_FULL_DEV_ECHO" &&
+    hc.ok && hc.verdict==="PASS" && (hc.warnings||[]).some(w=>w.includes("STATIC_FULL_DEV_ECHO")) &&
+    hc.close.static_full_dev_echo===true && hc.close.post_hoc_replay_suspect===true &&
+    clW.some(w=>w.includes("STATIC_FULL_DEV_ECHO")) && clW.some(w=>w.includes("POST_HOC_REPLAY_SUSPECT")) && clW.some(w=>w.includes("VERIFIED_FACTS_EMPTY")) &&
+    cc.discover_static_full_dev_echo===true && cc.discover_post_hoc_replay_suspect===true &&
+    (cc.warnings||[]).some(w=>w.includes("discover_static_full_dev_echo")) && (cc.warnings||[]).some(w=>w.includes("discover_post_hoc_replay_suspect"));
+  console.log(ok ? 1 : 0);
+' "$EC_FULL" "$EC_HC" "$EC_CC")"
+
 printf '=== test-discover-ctl.sh: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
